@@ -56,7 +56,14 @@ try {
     if ($sync.wait_status -ne 'quiet' -or $sync.screen_mode -ne 'full' -or $sync.screen -notmatch '(?m)^sync_wait_ok[ \t]*\r?$') {
         throw 'Synchronous send did not return its quiet screen snapshot'
     }
-    $null = Invoke-TestCli -CliArgs @('resize', $sessionName, '90', '28')
+    $resized = Invoke-TestCli -CliArgs @('resize', $sessionName, '90', '28')
+    if ($resized.wait_status -notin @('quiet', 'unchanged') -or $resized.screen_mode -ne 'full' -or $resized.size.width -ne 90 -or $resized.size.height -ne 28) {
+        throw 'Resize did not return its applied size and full screen'
+    }
+    $resizeAsync = Invoke-TestCli -CliArgs @('resize', $sessionName, '90', '28', '--async')
+    if ($resizeAsync.wait_status -ne 'skipped' -or $null -ne $resizeAsync.screen -or $resizeAsync.size.width -ne 90 -or $resizeAsync.size.height -ne 28) {
+        throw 'Async resize did not acknowledge its applied size without a screen'
+    }
     $full = Invoke-TestCli -CliArgs @('read', $sessionName, '--screen', 'full')
     if ($full.screen_mode -ne 'full' -or $full.row_wrapped.Count -ne $full.size.height) {
         throw 'Full read did not report its mode and physical-row wrap metadata'

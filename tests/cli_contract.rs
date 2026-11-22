@@ -67,7 +67,7 @@ fn markdown_is_default_and_errors_automatically_include_details() {
     let output = invoke_with_format(&["doctor", "example"], None, None, false);
     assert_eq!(output.status.code(), Some(3));
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("###screen\n###metadata\ncursor: null\nsize: null\ntimestamp_ms: "));
+    assert!(text.starts_with("###metadata\ncursor: null\nsize: null\ntimestamp_ms: "));
     assert!(text.contains("action: doctor\n"));
     assert!(text.contains("code: transport\n"));
     assert!(text.contains("delivery: not_sent\n"));
@@ -88,14 +88,20 @@ fn detail_flag_works_before_and_after_the_command() {
         let output = invoke_with_format(&args, None, None, false);
         assert_eq!(output.status.code(), Some(0));
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.starts_with("###screen\n"));
+        assert!(text.contains("Usage: shell"));
+        assert!(!text.contains("###screen"));
+        assert!(text.contains("###metadata\n"));
         assert!(text.contains("action: parse\n"));
         assert!(text.contains("alternate_screen: null\n"));
         assert!(text.contains("error: null\n"));
     }
-    let output = invoke_with_format(&["--help"], None, None, false);
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(!text.contains("action: parse\n"));
+    for args in [vec!["--help"], vec!["--version"]] {
+        let output = invoke_with_format(&args, None, None, false);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("###screen"));
+        assert!(!text.contains("###metadata"));
+        assert!(!text.contains("action: parse\n"));
+    }
 }
 
 fn validation(output: Output) {
@@ -334,6 +340,9 @@ fn session_only_commands_automatically_pin_owner_identity() {
             if matches!(variant, "Send" | "Keys") {
                 assert_eq!(action["screen"], "delta");
             }
+            if variant == "Resize" {
+                assert_eq!(action["async_mode"], index == 8);
+            }
             let reply = serde_json::json!({
                 "version": 1, "action": variant.to_lowercase(), "host": "user@example",
                 "session": "debug", "id": owner_id, "delivery": "acknowledged",
@@ -352,7 +361,7 @@ fn session_only_commands_automatically_pin_owner_identity() {
         vec!["resize", "debug", "120", "35"],
         vec!["send", "debug", "--text", "hello", "--async"],
         vec!["keys", "debug", "--async", "Ctrl-C"],
-        vec!["resize", "debug", "100", "30"],
+        vec!["resize", "debug", "100", "30", "--async"],
         vec!["close", "debug"],
     ] {
         let output = invoke_in_state(&args, None, Some(&state));
@@ -363,7 +372,7 @@ fn session_only_commands_automatically_pin_owner_identity() {
             assert_eq!(reply["screen"], "legacy full screen");
             assert!(reply["row_wrapped"].is_null());
         }
-        if matches!(args[0], "send" | "keys") {
+        if matches!(args[0], "send" | "keys" | "resize") {
             let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(
                 reply["wait_status"],

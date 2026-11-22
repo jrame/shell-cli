@@ -32,9 +32,9 @@ pub(super) fn request(entry: &Entry, action: Action, timeout: u64) -> Result<Rep
         })?;
     // The owner needs its entire wait budget, plus time to serialize and return
     // the final screen. A transport deadline at the same instant loses that reply.
-    let input_mode = input_mode(&action);
+    let wait_mode = screen_wait_mode(&action);
     let response_timeout = timeout
-        + if matches!(input_mode, Some((false, _))) {
+        + if matches!(wait_mode, Some((false, _))) {
             2
         } else {
             0
@@ -51,7 +51,7 @@ pub(super) fn request(entry: &Entry, action: Action, timeout: u64) -> Result<Rep
     ) || expected_id(&action).is_some();
     let snapshot = matches!(
         action,
-        Action::Read { .. } | Action::Send { .. } | Action::Keys { .. }
+        Action::Read { .. } | Action::Send { .. } | Action::Keys { .. } | Action::Resize { .. }
     );
     let result = (|| {
         write_frame(
@@ -68,7 +68,7 @@ pub(super) fn request(entry: &Entry, action: Action, timeout: u64) -> Result<Rep
         if snapshot && reply.screen_mode.is_none() && reply.screen.is_some() {
             reply.screen_mode = Some("full".into());
         }
-        if let Some((async_mode, _)) = input_mode {
+        if let Some((async_mode, _)) = wait_mode {
             if reply.wait_status.is_none() && reply.error.is_none() {
                 reply.wait_status = Some(if async_mode { "skipped" } else { "unsupported" }.into());
             }

@@ -138,5 +138,21 @@ fn local_diagnostics_report_source_and_effective_overrides_without_transport() {
     assert_eq!(reply["error"]["code"], "validation");
     let (code, _) = invoke(&cwd, &home, None, &["config", "show"]);
     assert_eq!(code, 0);
+
+    // The default output is the report itself, without terminal sections.
+    for args in [vec!["profiles", "list"], vec!["config", "show"]] {
+        let (_, json_reply) = invoke(&cwd, &home, None, &args);
+        let output = Command::new(env!("CARGO_BIN_EXE_shell"))
+            .current_dir(&cwd)
+            .args(["--config", path.to_str().unwrap()])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n", json_reply["screen"].as_str().unwrap())
+        );
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

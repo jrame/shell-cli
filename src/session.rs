@@ -74,7 +74,7 @@ fn io_fault(e: std::io::Error) -> Fault {
     }
 }
 
-fn input_mode(action: &Action) -> Option<(bool, ScreenMode)> {
+fn screen_wait_mode(action: &Action) -> Option<(bool, ScreenMode)> {
     match action {
         Action::Send {
             async_mode, screen, ..
@@ -82,6 +82,7 @@ fn input_mode(action: &Action) -> Option<(bool, ScreenMode)> {
         | Action::Keys {
             async_mode, screen, ..
         } => Some((*async_mode, *screen)),
+        Action::Resize { async_mode, .. } => Some((*async_mode, ScreenMode::Full)),
         _ => None,
     }
 }
@@ -594,19 +595,33 @@ fn handle(
             terminal.send(bytes.into_bytes(), timeout)?;
             reply.delivery = "acknowledged".into();
         }
-        Action::Resize { width, height, .. } => {
+        Action::Resize {
+            width,
+            height,
+            async_mode,
+            ..
+        } => {
+            size(width, height)?;
             if terminal.dead()? {
                 return Err(fault("session_closed", "SSH disconnected", 3));
             }
             // Hold the screen lock so repaint bytes cannot precede the parser resize.
             let mut parser = terminal.parser.lock().unwrap();
+            let unchanged = parser.screen().size() == (height, width);
             reply.delivery = "unknown".into();
             terminal
                 .master
                 .resize(pty_size(width, height))
                 .map_err(local)?;
             parser.screen_mut().set_size(height, width);
+            reply.size = Some(Size { width, height });
             reply.delivery = "acknowledged".into();
+            drop(parser);
+            // An unchanged size need not produce any remote output to wait for.
+            if unchanged && !async_mode {
+                terminal.snapshot(0, Some(ScreenMode::Full), reply)?;
+                reply.wait_status = Some("unchanged".into());
+            }
         }
         Action::Close { .. } => {
             reply.delivery = "unknown".into();
@@ -654,14 +669,12 @@ fn finish_pending(
         if let Err(e) = terminal.snapshot(0, Some(wait.mode), &mut wait.reply) {
             apply_fault(&mut wait.reply, e);
         } else if outcome == "timeout" {
-            apply_fault(
-                &mut wait.reply,
-                fault(
-                    "timeout",
-                    "terminal did not react and become quiet before the wait deadline; input was acknowledged locally; remote command completion is unknown",
-                    6,
-                ),
-            );
+            let message = if wait.reply.action == "resize" {
+                "terminal did not redraw and become quiet before the wait deadline; resize was acknowledged locally"
+            } else {
+                "terminal did not react and become quiet before the wait deadline; input was acknowledged locally; remote command completion is unknown"
+            };
+            apply_fault(&mut wait.reply, fault("timeout", message, 6));
         }
         // A disconnected caller never causes input to be replayed or SSH killed.
         let _ = write_frame(&mut wait.stream, &wait.reply);
@@ -745,8 +758,8 @@ fn serve_inner(config: Startup, ready_path: &Path, started: &mut bool) -> Result
                     };
                     let (action, host, name) = context(&req.action);
                     let mut reply = Reply::new(action, host, name);
-                    let input_mode = input_mode(&req.action);
-                    if matches!(input_mode, Some((false, _))) && pending.len() >= 32 {
+                    let wait_mode = screen_wait_mode(&req.action);
+                    if matches!(wait_mode, Some((false, _))) && pending.len() >= 32 {
                         apply_fault(
                             &mut reply,
                             fault("conflict", "too many pending screen waits", 5),
@@ -768,8 +781,8 @@ fn serve_inner(config: Startup, ready_path: &Path, started: &mut bool) -> Result
                         finish_pending(&mut terminal, &mut pending)?;
                     }
                     if reply.error.is_none() {
-                        if let Some((async_mode, mode)) = input_mode {
-                            if !async_mode {
+                        if let Some((async_mode, mode)) = wait_mode {
+                            if !async_mode && reply.wait_status.is_none() {
                                 // Leave the socket pending while accepting viewer refreshes,
                                 // Ctrl-C, reads and other requests on the same owner loop.
                                 pending.push(PendingResponse {
@@ -781,7 +794,9 @@ fn serve_inner(config: Startup, ready_path: &Path, started: &mut bool) -> Result
                                 });
                                 continue;
                             }
-                            reply.wait_status = Some("skipped".into());
+                            if async_mode {
+                                reply.wait_status = Some("skipped".into());
+                            }
                         }
                     }
                     let _ = write_frame(&mut stream, &reply);

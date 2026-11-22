@@ -191,6 +191,7 @@ enum Action {
         screen: ScreenMode,
         keys: Vec<String>,
     },
+    /// Resize the terminal, wait for its redraw and return a full screen.
     Resize {
         #[arg(long, default_value = "")]
         host: String,
@@ -198,6 +199,10 @@ enum Action {
         // Internal instance guard; kept in the owner protocol.
         #[arg(skip)]
         id: Option<String>,
+        /// Return the applied size immediately, without waiting for a screen snapshot.
+        #[arg(long = "async")]
+        #[serde(default)]
+        async_mode: bool,
         width: u16,
         height: u16,
     },
@@ -911,7 +916,34 @@ mod tests {
             }
         ));
         let cli = Cli::try_parse_from(["shell", "resize", "debug", "80", "24"]).unwrap();
-        assert!(matches!(cli.command, Action::Resize { id: None, .. }));
+        assert!(matches!(
+            cli.command,
+            Action::Resize {
+                id: None,
+                async_mode: false,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["shell", "resize", "debug", "80", "24", "--async"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Action::Resize {
+                id: None,
+                async_mode: true,
+                ..
+            }
+        ));
+        let old_resize: Action = serde_json::from_str(
+            r#"{"Resize":{"host":"lab","session":"debug","id":null,"width":80,"height":24}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old_resize,
+            Action::Resize {
+                async_mode: false,
+                ..
+            }
+        ));
         let cli = Cli::try_parse_from(["shell", "read", "debug", "--screen", "delta"]).unwrap();
         assert!(matches!(
             cli.command,

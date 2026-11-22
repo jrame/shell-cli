@@ -62,6 +62,13 @@ impl Options {
             serde_json::to_writer(&mut *out, reply)?;
             return writeln!(out);
         }
+        // Administrative reports and acknowledgements are not terminal screens.
+        let plain = matches!(
+            reply.action.as_str(),
+            "profiles" | "config" | "list" | "doctor" | "parse" | "upload" | "download" | "close"
+        ) || (matches!(reply.action.as_str(), "send" | "keys" | "resize")
+            && reply.screen.is_none()
+            && reply.screen_mode.is_none());
         if reply.completed.is_some() {
             writeln!(out, "###stdout")?;
             if let Some(stdout) = &reply.stdout {
@@ -72,9 +79,11 @@ impl Options {
                 write_raw(out, stderr)?;
             }
         } else {
-            match &reply.screen_mode {
-                Some(mode) => writeln!(out, "###screen {mode}")?,
-                None => writeln!(out, "###screen")?,
+            if !plain {
+                match &reply.screen_mode {
+                    Some(mode) => writeln!(out, "###screen {mode}")?,
+                    None => writeln!(out, "###screen")?,
+                }
             }
             // Requested scrollback precedes the visible screen, in terminal order.
             if let Some(history) = reply.history.as_deref().filter(|s| !s.is_empty()) {
@@ -99,6 +108,28 @@ impl Options {
                     }
                 }
             }
+        }
+        if plain && !self.detail && reply.error.is_none() {
+            if let Some(transfer) = &reply.transfer {
+                write_field(out, "transfer", &serde_json::to_value(transfer)?, 0)?;
+            }
+            if reply.screen.is_none() && reply.sessions.is_none() {
+                let value = serde_json::to_value(reply)?;
+                for key in [
+                    "action",
+                    "host",
+                    "session",
+                    "id",
+                    "delivery",
+                    "size",
+                    "wait_status",
+                ] {
+                    if !value[key].is_null() && value[key] != "" {
+                        write_field(out, key, &value[key], 0)?;
+                    }
+                }
+            }
+            return Ok(());
         }
         writeln!(out, "###metadata")?;
         match &reply.cursor {
@@ -222,6 +253,20 @@ mod tests {
         assert!(text.contains("error:\n  code: timeout\n"));
         assert!(text.contains("message: \"first\\n###screen\""));
         assert!(text.contains("screen: null\n"));
+    }
+
+    #[test]
+    fn acknowledgements_keep_delivery_and_wait_status_without_a_fake_screen() {
+        let mut reply = Reply::new("send", "lab", Some("debug"));
+        reply.id = Some("session-id".into());
+        reply.delivery = "acknowledged".into();
+        reply.wait_status = Some("skipped".into());
+        let mut out = Vec::new();
+        Options::default().write(&mut out, &reply).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "action: send\nhost: lab\nsession: debug\nid: session-id\ndelivery: acknowledged\nwait_status: skipped\n"
+        );
     }
 
     #[test]
