@@ -84,6 +84,9 @@ pub(crate) fn view_windows() -> Result<(), Fault> {
     });
     let mut stdout = std::io::stdout().lock();
     let mut previous = String::new();
+    // The owner omits the screen while this revision is still current, so an
+    // idle refresh carries no screen and nothing is redrawn.
+    let mut revision = None;
     loop {
         let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
         if unsafe { GetConsoleScreenBufferInfo(output, &mut info) } == 0 {
@@ -109,6 +112,7 @@ pub(crate) fn view_windows() -> Result<(), Fault> {
                 bytes,
                 width,
                 height,
+                screen_revision: revision,
             },
             2,
         )?;
@@ -122,6 +126,7 @@ pub(crate) fn view_windows() -> Result<(), Fault> {
                 previous = screen;
             }
         }
+        revision = reply.screen_revision;
         if reply.pane_dead == Some(true) {
             break;
         }

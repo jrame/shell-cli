@@ -26,10 +26,7 @@ struct Entry {
     id: String,
     token: String,
     port: u16,
-    #[serde(default)]
-    owner_lock: bool,
-    #[serde(default)]
-    transfer: Option<TransferConnection>,
+    transfer: TransferConnection,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,7 +38,6 @@ struct TransferConnection {
 #[derive(Serialize, Deserialize)]
 struct Startup {
     ssh: PathBuf,
-    #[serde(default)]
     connection: config::Connection,
     host: String,
     session: String,
@@ -60,7 +56,7 @@ struct Request {
 }
 
 fn local(e: impl std::fmt::Display) -> Fault {
-    fault("local", e.to_string(), 3)
+    fault(ErrorCode::Local, e.to_string())
 }
 
 fn io_fault(e: std::io::Error) -> Fault {
@@ -68,7 +64,7 @@ fn io_fault(e: std::io::Error) -> Fault {
         e.kind(),
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
     ) {
-        fault("timeout", e.to_string(), 6)
+        fault(ErrorCode::Timeout, e.to_string())
     } else {
         local(e)
     }
@@ -85,117 +81,6 @@ fn screen_wait_mode(action: &Action) -> Option<(bool, ScreenMode)> {
         Action::Resize { async_mode, .. } => Some((*async_mode, ScreenMode::Full)),
         _ => None,
     }
-}
-
-/// Keep the serialized owner protocol unchanged while accepting session-only CLI targets.
-pub(super) fn cli_args(
-    mut args: Vec<std::ffi::OsString>,
-) -> Result<Vec<std::ffi::OsString>, clap::Error> {
-    let mut command = None;
-    let mut positions = Vec::new();
-    let mut explicit_host = false;
-    let mut skip = false;
-    let mut positional_only = false;
-    for (i, arg) in args.iter().enumerate().skip(1) {
-        if skip {
-            skip = false;
-            continue;
-        }
-        let value = arg.to_string_lossy();
-        if !positional_only && value == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !positional_only && value.starts_with('-') {
-            let option = value.split('=').next().unwrap();
-            explicit_host |= option == "--host";
-            skip = !value.contains('=')
-                && matches!(
-                    option,
-                    "--ssh"
-                        | "--timeout"
-                        | "--host"
-                        | "--text"
-                        | "--file"
-                        | "--width"
-                        | "--height"
-                        | "--history"
-                        | "--bytes"
-                        | "--format"
-                        | "--screen"
-                        | "--config"
-                        | "--profile"
-                        | "--identity"
-                        | "--port"
-                        | "--jump"
-                        | "--local-forward"
-                        | "--remote-forward"
-                        | "--dynamic-forward"
-                        | "--ssh-config"
-                        | "-i"
-                        | "-p"
-                        | "-J"
-                        | "-L"
-                        | "-R"
-                        | "-D"
-                        | "-F"
-                );
-            continue;
-        }
-        if command.is_none() {
-            command = Some(value.into_owned());
-        } else {
-            positions.push(i);
-        }
-    }
-    if explicit_host {
-        return Ok(args);
-    }
-    let legacy = match command.as_deref() {
-        Some("show" | "status" | "read" | "send" | "close") => positions.len() == 2,
-        Some("resize") => positions.len() == 4,
-        Some("keys") if positions.len() >= 2 => {
-            let second = args[positions[1]].to_string_lossy();
-            if key(&second).is_none() {
-                true
-            } else if positions.len() >= 3 {
-                // A session may itself be named Enter. Never silently choose
-                // between two locally known destinations in that case.
-                let first = args[positions[0]].to_string_lossy();
-                let dir = state_dir().map_err(|e| {
-                    clap::Error::raw(clap::error::ErrorKind::InvalidValue, e.message)
-                })?;
-                let old = entry_path(&dir, &first, &second).exists();
-                if old
-                    && !matching_entries(&dir, &first)
-                        .map_err(|e| {
-                            clap::Error::raw(clap::error::ErrorKind::InvalidValue, e.message)
-                        })?
-                        .is_empty()
-                {
-                    return Err(clap::Error::raw(
-                        clap::error::ErrorKind::InvalidValue,
-                        "ambiguous keys target; use keys SESSION --host HOST KEYS",
-                    ));
-                }
-                old
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
-    if legacy {
-        let index = positions[0];
-        if let Some(separator) = args[..index].iter().position(|arg| arg == "--") {
-            let host = args.remove(index);
-            args.insert(separator, host);
-            args.insert(separator, "--host".into());
-        } else {
-            args.insert(index, "--host".into());
-        }
-    }
-    Ok(args)
 }
 
 fn matching_entries(dir: &Path, name: &str) -> Result<Vec<Entry>, Fault> {
@@ -240,14 +125,12 @@ pub(super) fn resolve_host(action: &mut Action) -> Result<(), Fault> {
             Ok(())
         }
         [] => Err(fault(
-            "session_not_found",
+            ErrorCode::SessionNotFound,
             "session does not exist on this client",
-            4,
         )),
         _ => Err(fault(
-            "conflict",
+            ErrorCode::Conflict,
             "session name exists on multiple hosts; specify --host HOST",
-            5,
         )),
     }
 }
@@ -267,7 +150,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
             if !host.is_empty() && entry.host != host {
                 continue;
             }
-            if entry.owner_lock && owner_stopped(&path, &entry)? {
+            if owner_stopped(&path)? {
                 remove_stopped_record(&path, &entry.id)?;
                 continue;
             }
@@ -284,7 +167,9 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
                     name: entry.session,
                     id: entry.id,
                 }),
-                Err(e) if e.exit == 4 => remove_stopped_record(&path, &entry.id)?,
+                Err(e) if e.code == ErrorCode::SessionNotFound => {
+                    remove_stopped_record(&path, &entry.id)?
+                }
                 Err(e) => return Err(e),
                 Ok(_) => return Err(local("local session owner rejected status")),
             }
@@ -307,6 +192,8 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
     // before ordinary requests so a pending screen wait cannot reject Ctrl-C.
     let record_lock = lock(&path)?;
     if let Action::Open { width, height, .. } = &cli.command {
+        // Under the global open lock; this record's own lock is held above.
+        remove_orphans(&dir);
         for existing in matching_entries(&dir, name)? {
             let existing_path = entry_path(&dir, &existing.host, &existing.session);
             let _other_lock = if existing_path != path {
@@ -317,21 +204,20 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
             // A concurrent close may have removed the scanned record.
             let existing = match load(&existing_path) {
                 Ok(entry) => entry,
-                Err(e) if e.exit == 4 => continue,
+                Err(e) if e.code == ErrorCode::SessionNotFound => continue,
                 Err(e) => return Err(e),
             };
-            if owner_stopped(&existing_path, &existing)? {
+            if owner_stopped(&existing_path)? {
                 fs::remove_file(existing_path).map_err(local)?;
                 continue;
             }
             return Err(fault(
-                "conflict",
+                ErrorCode::Conflict,
                 format!(
                     "session name already exists; \
                      close it explicitly first with `shell close {} --host {}`",
                     existing.session, existing.host
                 ),
-                5,
             ));
         }
         if path.exists() {
@@ -361,23 +247,18 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
         return Err(local("session metadata collision"));
     }
     if expected_id(&cli.command).is_some_and(|id| id != entry.id) {
-        return Err(fault("conflict", "session identity changed", 5));
+        return Err(fault(ErrorCode::Conflict, "session identity changed"));
     }
-    if entry.owner_lock && owner_stopped(&path, &entry)? {
+    if owner_stopped(&path)? {
         fs::remove_file(&path).map_err(local)?;
         if matches!(cli.command, Action::Close { .. }) {
             reply.id = Some(entry.id);
-            reply.delivery = "acknowledged".into();
+            reply.delivery = Delivery::Acknowledged;
             return Ok(reply);
         }
         return Err(stopped_owner());
     }
     if matches!(cli.command, Action::Upload { .. } | Action::Download { .. }) {
-        let saved = entry.transfer.as_ref().ok_or_else(|| {
-            local(
-                "this session predates file transfers; close and reopen it with the updated binary",
-            )
-        })?;
         // Status authenticates the selected owner and pins its generation. This
         // does not consume the screen baseline or send input to the terminal.
         let status = request(
@@ -389,7 +270,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
             cli.timeout,
         )?;
         if status.id.as_deref() != Some(&entry.id) {
-            return Err(fault("conflict", "session identity changed", 5));
+            return Err(fault(ErrorCode::Conflict, "session identity changed"));
         }
         if status.error.is_some() {
             reply.id = Some(entry.id);
@@ -403,7 +284,12 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
         }
         reply.id = Some(entry.id.clone());
         drop(record_lock);
-        transfer::execute(&saved.ssh, &saved.connection, cli, &mut reply)?;
+        transfer::execute(
+            &entry.transfer.ssh,
+            &entry.transfer.connection,
+            cli,
+            &mut reply,
+        )?;
         return Ok(reply);
     }
     let mut command = cli.command.clone();
@@ -412,8 +298,8 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
     | Action::Resize { id, .. }
     | Action::Close { id, .. } = &mut command
     {
-        // Pin the instance selected by name, and keep requests compatible with
-        // running owners whose protocol still requires a close ID.
+        // Pin the instance selected by name so a replacement generation that
+        // reuses the name cannot receive this request.
         if id.is_none() {
             *id = Some(entry.id.clone());
         }
@@ -425,13 +311,16 @@ pub(super) fn dispatch(cli: &Cli) -> Result<Reply, Fault> {
         None
     };
     match request(&entry, command, cli.timeout) {
-        Err(e) if e.exit == 4 && matches!(cli.command, Action::Close { .. }) => {
+        Err(e)
+            if e.code == ErrorCode::SessionNotFound
+                && matches!(cli.command, Action::Close { .. }) =>
+        {
             fs::remove_file(path).map_err(local)?;
             reply.id = Some(entry.id);
-            reply.delivery = "acknowledged".into();
+            reply.delivery = Delivery::Acknowledged;
             Ok(reply)
         }
-        Err(e) if e.exit == 4 => {
+        Err(e) if e.code == ErrorCode::SessionNotFound => {
             remove_stopped_record(&path, &entry.id)?;
             Err(e)
         }
@@ -473,9 +362,8 @@ fn start(config: Startup) -> Result<Reply, Fault> {
         if Instant::now() >= deadline {
             child.terminate();
             break Err(fault(
-                "timeout",
+                ErrorCode::Timeout,
                 "local session startup exceeded its deadline",
-                6,
             ));
         }
         thread::sleep(Duration::from_millis(20));
@@ -506,15 +394,18 @@ fn handle(
     reply: &mut Reply,
 ) -> Result<bool, Fault> {
     if req.token != entry.token {
-        return Err(fault("unauthorized", "invalid local session credential", 3));
+        return Err(fault(
+            ErrorCode::Unauthorized,
+            "invalid local session credential",
+        ));
     }
     validate_action(&req.action)?;
     let (_, host, name) = context(&req.action);
     if host != entry.host || name != Some(&entry.session) {
-        return Err(fault("conflict", "wrong session", 5));
+        return Err(fault(ErrorCode::Conflict, "wrong session"));
     }
     if expected_id(&req.action).is_some_and(|id| id != entry.id) {
-        return Err(fault("conflict", "session identity changed", 5));
+        return Err(fault(ErrorCode::Conflict, "session identity changed"));
     }
     reply.id = Some(entry.id.clone());
     let timeout = req.timeout.clamp(1, 120);
@@ -523,6 +414,7 @@ fn handle(
             bytes,
             width,
             height,
+            screen_revision,
             ..
         } => {
             size(width, height)?;
@@ -541,8 +433,13 @@ fn handle(
                         .map_err(local)?;
                     parser.screen_mut().set_size(height, width);
                 }
-                reply.screen =
-                    Some(String::from_utf8_lossy(&parser.screen().state_formatted()).into_owned());
+                // Polling viewers skip formatting and transferring an unchanged screen.
+                if screen_revision != Some(parser.changes) {
+                    reply.screen = Some(
+                        String::from_utf8_lossy(&parser.screen().state_formatted()).into_owned(),
+                    );
+                }
+                reply.screen_revision = Some(parser.changes);
             }
             reply.pane_dead = Some(terminal.dead()?);
         }
@@ -562,14 +459,14 @@ fn handle(
                     .chars()
                     .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             {
-                return Err(fault("validation", "invalid terminal input", 2));
+                return Err(fault(ErrorCode::Validation, "invalid terminal input"));
             }
             let mut bytes = text.into_bytes();
             if enter {
                 bytes.push(b'\r');
             }
             terminal.send(bytes, timeout)?;
-            reply.delivery = "acknowledged".into();
+            reply.delivery = Delivery::Acknowledged;
         }
         Action::Keys { keys, .. } => {
             let application = terminal
@@ -593,7 +490,7 @@ fn handle(
                 }
             }
             terminal.send(bytes.into_bytes(), timeout)?;
-            reply.delivery = "acknowledged".into();
+            reply.delivery = Delivery::Acknowledged;
         }
         Action::Resize {
             width,
@@ -603,56 +500,63 @@ fn handle(
         } => {
             size(width, height)?;
             if terminal.dead()? {
-                return Err(fault("session_closed", "SSH disconnected", 3));
+                return Err(fault(ErrorCode::SessionClosed, "SSH disconnected"));
             }
             // Hold the screen lock so repaint bytes cannot precede the parser resize.
             let mut parser = terminal.parser.lock().unwrap();
             let unchanged = parser.screen().size() == (height, width);
-            reply.delivery = "unknown".into();
+            reply.delivery = Delivery::Unknown;
             terminal
                 .master
                 .resize(pty_size(width, height))
                 .map_err(local)?;
             parser.screen_mut().set_size(height, width);
             reply.size = Some(Size { width, height });
-            reply.delivery = "acknowledged".into();
+            reply.delivery = Delivery::Acknowledged;
             drop(parser);
             // An unchanged size need not produce any remote output to wait for.
             if unchanged && !async_mode {
                 terminal.snapshot(0, Some(ScreenMode::Full), reply)?;
-                reply.wait_status = Some("unchanged".into());
+                reply.wait_status = Some(WaitStatus::Unchanged);
             }
         }
         Action::Close { .. } => {
-            reply.delivery = "unknown".into();
+            reply.delivery = Delivery::Unknown;
             terminal.child.kill().map_err(local)?;
             terminal.child.wait().map_err(local)?;
-            reply.delivery = "acknowledged".into();
+            reply.delivery = Delivery::Acknowledged;
             return Ok(true);
         }
-        _ => return Err(fault("validation", "unsupported local session request", 2)),
+        _ => {
+            return Err(fault(
+                ErrorCode::Validation,
+                "unsupported local session request",
+            ))
+        }
     }
     Ok(false)
 }
 
 struct PendingResponse {
-    stream: TcpStream,
+    responder: Responder,
     reply: Reply,
     revision: u64,
     deadline: Instant,
     mode: ScreenMode,
 }
 
+/// Reply to every wait whose outcome is known; returns their write signals.
 fn finish_pending(
     terminal: &mut Terminal,
     pending: &mut Vec<PendingResponse>,
-) -> Result<(), Fault> {
+) -> Result<Vec<mpsc::Receiver<()>>, Fault> {
+    let mut written = Vec::new();
     let dead = terminal.dead()?;
     let mut index = 0;
     while index < pending.len() {
         let wait = &pending[index];
         let outcome = if dead {
-            Some("closed")
+            Some(WaitStatus::Closed)
         } else {
             terminal.parser.lock().unwrap().activity.outcome(
                 wait.revision,
@@ -665,21 +569,20 @@ fn finish_pending(
             continue;
         };
         let mut wait = pending.remove(index);
-        wait.reply.wait_status = Some(outcome.into());
+        wait.reply.wait_status = Some(outcome);
         if let Err(e) = terminal.snapshot(0, Some(wait.mode), &mut wait.reply) {
             apply_fault(&mut wait.reply, e);
-        } else if outcome == "timeout" {
-            let message = if wait.reply.action == "resize" {
+        } else if outcome == WaitStatus::Timeout {
+            let message = if wait.reply.action == ActionKind::Resize {
                 "terminal did not redraw and become quiet before the wait deadline; resize was acknowledged locally"
             } else {
                 "terminal did not react and become quiet before the wait deadline; input was acknowledged locally; remote command completion is unknown"
             };
-            apply_fault(&mut wait.reply, fault("timeout", message, 6));
+            apply_fault(&mut wait.reply, fault(ErrorCode::Timeout, message));
         }
-        // A disconnected caller never causes input to be replayed or SSH killed.
-        let _ = write_frame(&mut wait.stream, &wait.reply);
+        written.push(wait.responder.send(wait.reply));
     }
-    Ok(())
+    Ok(written)
 }
 
 fn serve_inner(config: Startup, ready_path: &Path, started: &mut bool) -> Result<(), Fault> {
@@ -689,29 +592,20 @@ fn serve_inner(config: Startup, ready_path: &Path, started: &mut bool) -> Result
         return Err(local("invalid startup timeout"));
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(local)?;
-    listener.set_nonblocking(true).map_err(local)?;
     let mut terminal = Terminal::open(&config)?;
-    // Acquire before publication and keep until after metadata cleanup. Never
-    // unlink the lock file: a concurrent opener must use the same OS lock.
-    let _owner_lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(config.path.with_extension("owner"))
-        .map_err(local)?;
-    _owner_lock.try_lock_exclusive().map_err(local)?;
+    // Acquire before publication and keep until after metadata cleanup. Orphan
+    // cleanup only unlinks an unheld lock whose record does not exist.
+    let _owner_lock = hold_owner_lock(&config.path)?;
     let entry = Entry {
         host: config.host,
         session: config.session,
         id: config.id,
         token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
         port: listener.local_addr().map_err(local)?.port(),
-        owner_lock: true,
-        transfer: Some(TransferConnection {
+        transfer: TransferConnection {
             ssh: config.ssh.clone(),
             connection: config.connection.clone(),
-        }),
+        },
     };
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -720,9 +614,9 @@ fn serve_inner(config: Startup, ready_path: &Path, started: &mut bool) -> Result
         .map_err(local)?;
     write_frame(&mut file, &entry)?;
     drop(file);
-    let mut ready = Reply::new("open", &entry.host, Some(&entry.session));
+    let mut ready = Reply::new(ActionKind::Open, &entry.host, Some(&entry.session));
     ready.id = Some(entry.id.clone());
-    ready.delivery = "acknowledged".into();
+    ready.delivery = Delivery::Acknowledged;
     if let Err(e) = publish_ready(ready_path, &ready) {
         let _ = fs::remove_file(&config.path);
         return Err(e);
@@ -730,6 +624,9 @@ fn serve_inner(config: Startup, ready_path: &Path, started: &mut bool) -> Result
     *started = true;
     let mut pending = Vec::new();
     let result = (|| {
+        // Connection threads read frames and write replies; this loop stays the
+        // only place that touches the terminal, so input remains serialized.
+        let (_acceptor, requests) = accept_requests(listener)?;
         loop {
             finish_pending(&mut terminal, &mut pending)?;
             terminal.dead()?;
@@ -739,76 +636,70 @@ fn serve_inner(config: Startup, ready_path: &Path, started: &mut bool) -> Result
             {
                 break;
             }
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    // Winsock inherits nonblocking mode from the listener. The
-                    // protocol reader needs to wait for the complete frame;
-                    // otherwise a perfectly valid client can be reset before
-                    // its first byte arrives (especially the polling viewer).
-                    stream.set_nonblocking(false).map_err(local)?;
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .map_err(local)?;
-                    stream
-                        .set_write_timeout(Some(Duration::from_secs(2)))
-                        .map_err(local)?;
-                    // Malformed/unauthenticated clients cannot stop the session owner.
-                    let Ok(req) = read_frame::<Request>(&stream) else {
-                        continue;
-                    };
-                    let (action, host, name) = context(&req.action);
-                    let mut reply = Reply::new(action, host, name);
-                    let wait_mode = screen_wait_mode(&req.action);
-                    if matches!(wait_mode, Some((false, _))) && pending.len() >= 32 {
-                        apply_fault(
-                            &mut reply,
-                            fault("conflict", "too many pending screen waits", 5),
-                        );
-                        let _ = write_frame(&mut stream, &reply);
-                        continue;
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(req.timeout.clamp(1, 120));
-                    let revision = terminal.parser.lock().unwrap().activity.revision;
-                    let close = match handle(&mut terminal, &entry, req, &mut reply) {
-                        Ok(close) => close,
-                        Err(e) => {
-                            apply_fault(&mut reply, e);
-                            false
-                        }
-                    };
-                    if close {
-                        fs::remove_file(&config.path).map_err(local)?;
-                        finish_pending(&mut terminal, &mut pending)?;
-                    }
-                    if reply.error.is_none() {
-                        if let Some((async_mode, mode)) = wait_mode {
-                            if !async_mode && reply.wait_status.is_none() {
-                                // Leave the socket pending while accepting viewer refreshes,
-                                // Ctrl-C, reads and other requests on the same owner loop.
-                                pending.push(PendingResponse {
-                                    stream,
-                                    reply,
-                                    revision,
-                                    deadline,
-                                    mode,
-                                });
-                                continue;
-                            }
-                            if async_mode {
-                                reply.wait_status = Some("skipped".into());
-                            }
-                        }
-                    }
-                    let _ = write_frame(&mut stream, &reply);
-                    if close {
-                        return Ok(());
-                    }
+            // Requests wake the loop at once; poll quickly only for screen waits.
+            let tick = if pending.is_empty() {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(10)
+            };
+            let (req, responder) = match requests.recv_timeout(tick) {
+                Ok(incoming) => incoming?,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(local("local session listener stopped"))
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) => return Err(local(e)),
+            };
+            let (action, host, name) = context(&req.action);
+            let mut reply = Reply::new(action, host, name);
+            let wait_mode = screen_wait_mode(&req.action);
+            if matches!(wait_mode, Some((false, _))) && pending.len() >= MAX_PENDING {
+                apply_fault(
+                    &mut reply,
+                    fault(ErrorCode::Conflict, "too many pending screen waits"),
+                );
+                responder.send(reply);
+                continue;
             }
+            let deadline = Instant::now() + Duration::from_secs(req.timeout.clamp(1, 120));
+            let revision = terminal.parser.lock().unwrap().activity.revision;
+            let close = match handle(&mut terminal, &entry, req, &mut reply) {
+                Ok(close) => close,
+                Err(e) => {
+                    apply_fault(&mut reply, e);
+                    false
+                }
+            };
+            if close {
+                fs::remove_file(&config.path).map_err(local)?;
+                let mut written = finish_pending(&mut terminal, &mut pending)?;
+                written.push(responder.send(reply));
+                // Let connection threads deliver the final replies before exit.
+                let deadline = Instant::now() + IO_TIMEOUT + Duration::from_secs(1);
+                for done in written {
+                    let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+                return Ok(());
+            }
+            if reply.error.is_none() {
+                if let Some((async_mode, mode)) = wait_mode {
+                    if !async_mode && reply.wait_status.is_none() {
+                        // Park the reply while serving viewer refreshes, Ctrl-C,
+                        // reads and other requests on the same owner loop.
+                        pending.push(PendingResponse {
+                            responder,
+                            reply,
+                            revision,
+                            deadline,
+                            mode,
+                        });
+                        continue;
+                    }
+                    if async_mode {
+                        reply.wait_status = Some(WaitStatus::Skipped);
+                    }
+                }
+            }
+            responder.send(reply);
         }
         Ok(())
     })();
@@ -828,7 +719,7 @@ pub(super) fn serve() {
         return;
     };
     let ready_path = config.path.with_extension(format!("{}.ready", config.id));
-    let mut reply = Reply::new("open", &config.host, Some(&config.session));
+    let mut reply = Reply::new(ActionKind::Open, &config.host, Some(&config.session));
     reply.id = Some(config.id.clone());
     let mut started = false;
     if let Err(e) = serve_inner(config, &ready_path, &mut started) {

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$SshHost,
-    [string]$CliPath = "$PSScriptRoot\..\target\sync-default\release\shell.exe",
+    [string]$CliPath = "$PSScriptRoot\..\target\release\shell.exe",
     [string]$SshClient = "$env:WINDIR\System32\OpenSSH\ssh.exe"
 )
 $ErrorActionPreference = 'Stop'

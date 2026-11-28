@@ -34,7 +34,7 @@ For a command with a definite result and output that is independent of terminal 
 shell exec lab --text "ls -la /srv/app" --format json
 ```
 
-The JSON response includes `stdout`, `stderr`, `exit_code` and `completed`. `exec` opens a separate connection with a fresh shell; it does not inherit the terminal session's directory or environment. Interactive terminals now default to 120 × 40; adjust with `open --width N --height N` or `resize`.
+The JSON response includes `stdout`, `stderr`, `exit_code` and `completed`. `exec` opens a separate connection with a fresh shell; it does not inherit the terminal session's directory or environment. Interactive terminals default to 120 × 40; adjust with `open --width N --height N` or `resize`.
 
 On Windows, `cannot protect session directory` means the directory's ACL could not be restricted. The error includes the path and account. A sandbox can deny this operation: retry outside it under the same account, or choose a dedicated directory with `SHELL_CLI_STATE_DIR` where permission changes are allowed.
 

@@ -115,6 +115,9 @@ pub(super) struct TerminalScreen {
     pub(super) parser: vt100::Parser<TerminalReplies>,
     pub(super) audit: AppendAudit,
     pub(super) activity: OutputActivity,
+    /// Counts every possible screen change (output or direct mutation such as
+    /// a resize). Unlike `activity.revision`, it never satisfies a screen wait.
+    pub(super) changes: u64,
 }
 
 impl TerminalScreen {
@@ -123,6 +126,7 @@ impl TerminalScreen {
         self.parser.process(bytes);
         if !bytes.is_empty() {
             self.activity.record(Instant::now());
+            self.changes = self.changes.wrapping_add(1);
         }
     }
 
@@ -132,6 +136,7 @@ impl TerminalScreen {
 
     pub(super) fn screen_mut(&mut self) -> &mut vt100::Screen {
         self.audit.unsafe_output = true;
+        self.changes = self.changes.wrapping_add(1);
         self.parser.screen_mut()
     }
 }
@@ -153,7 +158,7 @@ impl OutputActivity {
         revision: u64,
         deadline: Instant,
         now: Instant,
-    ) -> Option<&'static str> {
+    ) -> Option<WaitStatus> {
         // Quiet must have been reached by the deadline, even if the owner wakes
         // slightly late. Receiving bytes (including an echo) is only a heuristic.
         if self.revision != revision
@@ -161,9 +166,9 @@ impl OutputActivity {
                 .last_output
                 .is_some_and(|last| last + SCREEN_QUIET <= now && last + SCREEN_QUIET <= deadline)
         {
-            Some("quiet")
+            Some(WaitStatus::Quiet)
         } else if now >= deadline {
-            Some("timeout")
+            Some(WaitStatus::Timeout)
         } else {
             None
         }

@@ -67,23 +67,11 @@ impl Terminal {
             quote(&marker)
         );
         let mut cmd = CommandBuilder::new(&config.ssh);
-        cmd.args([
-            "-tt",
-            "-e",
-            "none",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-        ]);
-        cmd.args(config.connection.args());
-        cmd.args(["--", &config.host, &bootstrap]);
+        cmd.args(ssh::args(
+            &config.connection,
+            &config.host,
+            ssh::Remote::Terminal(&bootstrap),
+        ));
         cmd.env("TERM", "xterm-256color");
         let (input, rx) = mpsc::sync_channel::<Input>(32);
         thread::spawn(move || {
@@ -104,6 +92,7 @@ impl Terminal {
             ),
             audit: AppendAudit::default(),
             activity: OutputActivity::default(),
+            changes: 0,
         }));
         let screen = parser.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -135,7 +124,7 @@ impl Terminal {
         let child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| fault("transport", format!("cannot start SSH: {e}"), 3))?;
+            .map_err(|e| fault(ErrorCode::Transport, format!("cannot start SSH: {e}")))?;
         drop(pair.slave);
         let mut terminal = Self {
             child,
@@ -152,22 +141,20 @@ impl Terminal {
             }
             if terminal.dead()? {
                 return Err(fault(
-                    "transport",
+                    ErrorCode::Transport,
                     format!(
                         "SSH startup failed: {}",
                         terminal.parser.lock().unwrap().screen().contents()
                     ),
-                    3,
                 ));
             }
             if started.elapsed() >= Duration::from_secs(config.timeout) {
                 return Err(fault(
-                    "timeout",
+                    ErrorCode::Timeout,
                     format!(
                         "SSH did not open a terminal before the deadline: {}",
                         terminal.parser.lock().unwrap().screen().contents()
                     ),
-                    6,
                 ));
             }
             thread::sleep(Duration::from_millis(20));
@@ -184,20 +171,18 @@ impl Terminal {
     pub(super) fn send(&mut self, bytes: Vec<u8>, timeout: u64) -> Result<(), Fault> {
         if self.dead()? {
             return Err(fault(
-                "session_closed",
+                ErrorCode::SessionClosed,
                 "SSH disconnected; open a new session explicitly",
-                3,
             ));
         }
         let (ack, rx) = mpsc::channel();
         self.input
             .try_send((bytes, ack))
-            .map_err(|_| fault("conflict", "terminal input is busy", 5))?;
+            .map_err(|_| fault(ErrorCode::Conflict, "terminal input is busy"))?;
         match rx.recv_timeout(Duration::from_secs(timeout)) {
             Ok(Ok(())) => Ok(()),
             result => Err(Fault {
-                code: "transport",
-                exit: 3,
+                code: ErrorCode::Transport,
                 unknown: true,
                 message: format!("terminal input outcome is unknown: {result:?}"),
             }),
@@ -235,7 +220,7 @@ impl Terminal {
             reply.alternate_screen = Some(screen.alternate_screen());
         }
         reply.screen = Some(grid(screen));
-        reply.screen_mode = Some("full".into());
+        reply.screen_mode = Some(ScreenMode::Full);
         reply.row_wrapped = Some((0..rows).map(|row| screen.row_wrapped(row)).collect());
         if history > 0 {
             let mut past = screen.clone();
@@ -263,7 +248,7 @@ impl Terminal {
                 {
                     reply.screen = Some(screen);
                     reply.row_wrapped = Some(wrapped);
-                    reply.screen_mode = Some("delta".into());
+                    reply.screen_mode = Some(ScreenMode::Delta);
                 }
             }
             self.read_baseline = Some(next);

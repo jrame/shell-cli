@@ -1,15 +1,21 @@
 //! A bounded SFTP v3 client over `ssh -s sftp`. Paths are protocol strings,
-//! never shell commands or sftp batch input. Only one request is in flight.
+//! never shell commands or sftp batch input. One file is open at a time; its
+//! READ/WRITE requests are pipelined up to `WINDOW` outstanding requests.
 //! Wire format: draft-ietf-secsh-filexfer-02, as implemented by OpenSSH.
 use super::*;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const CHUNK: usize = 32 * 1024;
+/// Maximum outstanding READ or WRITE requests for the open file.
+const WINDOW: usize = 16;
+/// Smallest READ length used after a server returns short reads.
+const MIN_READ: u32 = 512;
 const MAX_PACKET: usize = 256 * 1024;
 const READ: u32 = 1;
 const WRITE: u32 = 2;
@@ -21,20 +27,16 @@ pub(super) struct Report {
     source: String,
     destination: String,
     bytes: u64,
-    #[serde(default)]
     sources: Vec<String>,
-    #[serde(default)]
     files: usize,
-    #[serde(default)]
     directories: usize,
 }
 
 pub(super) fn validate_paths(local: &Path, remote: &str) -> Result<(), Fault> {
     if local.as_os_str().is_empty() || local.to_string_lossy().chars().any(char::is_control) {
         return Err(fault(
-            "validation",
+            ErrorCode::Validation,
             "provide a local filename without control characters",
-            2,
         ));
     }
     if !remote.starts_with('/')
@@ -43,27 +45,25 @@ pub(super) fn validate_paths(local: &Path, remote: &str) -> Result<(), Fault> {
         || remote.split('/').any(|part| matches!(part, "." | ".."))
     {
         return Err(fault(
-            "validation",
+            ErrorCode::Validation,
             "remote path must be absolute, without dot components or control characters",
-            2,
         ));
     }
     Ok(())
 }
 
 fn local(e: impl std::fmt::Display) -> Fault {
-    fault("local", e.to_string(), 3)
+    fault(ErrorCode::Local, e.to_string())
 }
 
 fn transport(e: impl std::fmt::Display) -> Fault {
-    fault("transport", format!("SFTP: {e}"), 3)
+    fault(ErrorCode::Transport, format!("SFTP: {e}"))
 }
 
 fn conflict() -> Fault {
     fault(
-        "conflict",
+        ErrorCode::Conflict,
         "destination already exists; use --overwrite to replace its contents",
-        5,
     )
 }
 
@@ -77,7 +77,7 @@ struct Entry {
 }
 
 fn invalid(message: impl Into<String>) -> Fault {
-    fault("validation", message, 2)
+    fault(ErrorCode::Validation, message)
 }
 
 fn remote_path(path: &str) -> String {
@@ -146,9 +146,8 @@ fn upload_tree(
 ) -> Result<(), Fault> {
     if Instant::now() >= deadline {
         return Err(fault(
-            "timeout",
+            ErrorCode::Timeout,
             "transfer deadline exceeded while inspecting local sources",
-            6,
         ));
     }
     let metadata = fs::symlink_metadata(path).map_err(local)?;
@@ -239,9 +238,8 @@ fn check_destination(path: &Path, overwrite: bool) -> Result<(), Fault> {
     match fs::symlink_metadata(path) {
         Ok(_) if !overwrite => Err(conflict()),
         Ok(m) if !m.is_file() => Err(fault(
-            "validation",
+            ErrorCode::Validation,
             "destination must be a regular file, not a directory or symlink",
-            2,
         )),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -290,7 +288,7 @@ pub(super) fn execute(
             *overwrite,
             *recursive,
         ),
-        _ => return Err(fault("validation", "expected a transfer command", 2)),
+        _ => return Err(fault(ErrorCode::Validation, "expected a transfer command")),
     };
     let deadline = Instant::now() + Duration::from_secs(cli.timeout);
     let sources: Vec<String> = if upload {
@@ -336,48 +334,17 @@ pub(super) fn execute(
     } else if remotes.len() == 1 && !recursive {
         check_destination(&locals[0], overwrite)?;
     }
-    let mut command = Command::new(ssh);
-    command
-        .args(connection.for_transfer().args())
-        .args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ControlPath=none",
-            "-o",
-            "ConnectTimeout=10",
-            "-s",
-            "--",
-            &reply.host,
-            "sftp",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
     let mut process = Process(
-        command
+        ssh::command(ssh, ssh::args(connection, &reply.host, ssh::Remote::Sftp))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| transport(format!("cannot start SSH: {e}")))?,
     );
     let input = process.0.stdin.take().unwrap();
     let output = process.0.stdout.take().unwrap();
-    let stderr = process.0.stderr.take().unwrap();
-    let (err_tx, err_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = err_tx.send(drain(stderr).0);
-    });
+    let (stderr, err_worker) = ssh::capture(process.0.stderr.take().unwrap());
     let changed = Arc::new(AtomicBool::new(false));
     let mutation = changed.clone();
     let (tx, rx) = mpsc::channel();
@@ -427,9 +394,8 @@ pub(super) fn execute(
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let timeout = || {
         fault(
-            "timeout",
+            ErrorCode::Timeout,
             "file transfer deadline exceeded; destination may contain partial data",
-            6,
         )
     };
     let mut result = match rx.recv_timeout(remaining()) {
@@ -462,8 +428,12 @@ pub(super) fn execute(
     // I/O after the connection is killed. Never retry an ambiguous operation.
     drop(process);
     if let Err(mut e) = result {
-        if let Ok(stderr) = err_rx.recv_timeout(Duration::from_millis(100)) {
-            let diagnostic = lines(&stderr);
+        let waited = Instant::now();
+        while !err_worker.is_finished() && waited.elapsed() < Duration::from_millis(100) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if err_worker.is_finished() {
+            let diagnostic = lines(&stderr.lock().unwrap().bytes);
             if !diagnostic.is_empty() {
                 e.message.push_str(&format!("; SSH: {diagnostic}"));
             }
@@ -480,7 +450,7 @@ pub(super) fn execute(
         files,
         directories,
     });
-    reply.delivery = "acknowledged".into();
+    reply.delivery = Delivery::Acknowledged;
     reply.screen = Some(format!(
         "{} {files} files, {directories} directories, {bytes} bytes.",
         if upload { "Uploaded" } else { "Downloaded" }
@@ -498,14 +468,17 @@ fn string(data: &mut Vec<u8>, value: &[u8]) {
 
 struct Decoder<'a>(&'a [u8]);
 impl<'a> Decoder<'a> {
-    fn attributes(&mut self) -> Result<u32, Fault> {
+    /// Returns the file type bits and the size, when the server sent one.
+    fn attributes(&mut self) -> Result<(u32, Option<u64>), Fault> {
         let flags = self.number()?;
         if flags & !0x8000000f != 0 {
             return Err(transport("unsupported attribute flags"));
         }
-        if flags & 1 != 0 {
-            self.take(8)?;
-        }
+        let size = if flags & 1 != 0 {
+            Some(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+        } else {
+            None
+        };
         if flags & 2 != 0 {
             self.take(8)?;
         }
@@ -520,7 +493,7 @@ impl<'a> Decoder<'a> {
                 self.string()?;
             }
         }
-        Ok(mode & 0o170000)
+        Ok((mode & 0o170000, size))
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], Fault> {
         if n > self.0.len() {
@@ -544,11 +517,14 @@ struct Packet {
     body: Vec<u8>,
 }
 impl Packet {
-    fn file_type(&self) -> Result<u32, Fault> {
+    fn attributes(&self) -> Result<(u32, Option<u64>), Fault> {
         if self.kind != 105 {
             return Err(self.error("stat"));
         }
         Decoder(&self.body).attributes()
+    }
+    fn file_type(&self) -> Result<u32, Fault> {
+        Ok(self.attributes()?.0)
     }
     fn status(&self) -> Result<(u32, String), Fault> {
         if self.kind != 101 {
@@ -562,9 +538,8 @@ impl Packet {
     fn error(&self, operation: &str) -> Fault {
         match self.status() {
             Ok((code, message)) => fault(
-                "remote",
+                ErrorCode::Remote,
                 format!("SFTP {operation} failed (status {code}): {message}"),
-                3,
             ),
             Err(e) => e,
         }
@@ -576,12 +551,25 @@ impl Packet {
             Err(self.error(operation))
         }
     }
-    fn regular(&self) -> Result<(), Fault> {
-        if self.file_type()? != 0o100000 {
-            return Err(fault("validation", "remote path must be a regular file", 2));
+    /// Checks for a regular file and returns its reported size, if any.
+    fn regular(&self) -> Result<Option<u64>, Fault> {
+        let (kind, size) = self.attributes()?;
+        if kind != 0o100000 {
+            return Err(fault(
+                ErrorCode::Validation,
+                "remote path must be a regular file",
+            ));
         }
-        Ok(())
+        Ok(size)
     }
+}
+
+/// An outstanding READ request for `len` bytes at `offset`.
+#[derive(Clone, Copy)]
+struct ReadRequest {
+    id: u32,
+    offset: u64,
+    len: u32,
 }
 
 struct Client<R, W> {
@@ -604,9 +592,8 @@ impl<R: Read, W: Write> Client<R, W> {
             // killing SSH alone cannot enforce the command's deadline.
             if Instant::now() >= deadline {
                 return Err(fault(
-                    "timeout",
+                    ErrorCode::Timeout,
                     "file transfer deadline exceeded; destination may contain partial data",
-                    6,
                 ));
             }
             let result = if entry.directory {
@@ -771,17 +758,28 @@ impl<R: Read, W: Write> Client<R, W> {
             body: data[1..].to_vec(),
         })
     }
-    fn request(&mut self, kind: u8, body: &[u8]) -> Result<Packet, Fault> {
+    /// Sends a request without waiting for its response; returns its ID.
+    fn send_request(&mut self, kind: u8, body: &[u8]) -> Result<u32, Fault> {
         self.id = self.id.wrapping_add(1);
         let mut data = self.id.to_be_bytes().to_vec();
         data.extend(body);
         self.send(kind, &data)?;
+        Ok(self.id)
+    }
+    /// Receives the next response and strips its request ID.
+    fn reply(&mut self) -> Result<(u32, Packet), Fault> {
         let mut packet = self.receive()?;
         let mut response = Decoder(&packet.body);
-        if response.number()? != self.id {
+        let id = response.number()?;
+        packet.body = response.0.to_vec();
+        Ok((id, packet))
+    }
+    fn request(&mut self, kind: u8, body: &[u8]) -> Result<Packet, Fault> {
+        let id = self.send_request(kind, body)?;
+        let (reply, packet) = self.reply()?;
+        if reply != id {
             return Err(transport("response ID mismatch"));
         }
-        packet.body = response.0.to_vec();
         Ok(packet)
     }
     fn stat(&mut self, kind: u8, value: &[u8]) -> Result<Packet, Fault> {
@@ -812,7 +810,7 @@ impl<R: Read, W: Write> Client<R, W> {
         overwrite: bool,
         changed: &AtomicBool,
     ) -> Result<u64, Fault> {
-        let (mut file, handle) = if upload {
+        let (mut file, handle, size) = if upload {
             let file = File::open(local_path).map_err(local)?;
             if !file.metadata().map_err(local)?.is_file() {
                 return Err(local("source is not a regular file"));
@@ -840,10 +838,10 @@ impl<R: Read, W: Write> Client<R, W> {
                 data.extend(0u64.to_be_bytes());
                 self.request(10, &data)?.ok("truncate")?;
             }
-            (file, handle)
+            (file, handle, None)
         } else {
             let handle = self.open(remote, READ)?;
-            self.stat(8, &handle)?.regular()?;
+            let size = self.stat(8, &handle)?.regular()?;
             check_destination(local_path, overwrite)?;
             let mut options = OpenOptions::new();
             options.write(true);
@@ -864,54 +862,143 @@ impl<R: Read, W: Write> Client<R, W> {
                 return Err(local("destination is not a regular file"));
             }
             file.set_len(0).map_err(local)?;
-            (file, handle)
+            (file, handle, size)
         };
-        let mut offset = 0u64;
-        let mut buffer = vec![0; CHUNK];
-        loop {
-            let mut data = Vec::new();
-            string(&mut data, &handle);
-            data.extend(offset.to_be_bytes());
-            let n = if upload {
-                let n = file.read(&mut buffer).map_err(local)?;
-                if n == 0 {
-                    break;
-                }
-                string(&mut data, &buffer[..n]);
-                self.request(6, &data)?.ok("write")?;
-                n
-            } else {
-                u32_bytes(&mut data, CHUNK as u32);
-                let packet = self.request(5, &data)?;
-                if packet.kind == 101 && packet.status()?.0 == 1 {
-                    break;
-                }
-                if packet.kind != 103 {
-                    return Err(packet.error("read"));
-                }
-                let bytes = Decoder(&packet.body).string()?;
-                if bytes.is_empty() || bytes.len() > CHUNK {
-                    return Err(transport("invalid data length"));
-                }
-                file.write_all(bytes).map_err(local)?;
-                bytes.len()
-            };
-            offset = offset
-                .checked_add(n as u64)
-                .ok_or_else(|| transport("file offset overflow"))?;
-        }
+        let bytes = if upload {
+            self.upload_data(&mut file, &handle)?
+        } else {
+            self.download_data(&mut file, &handle, size)?
+        };
         self.stat(4, &handle)?.ok("close")?;
         if !upload {
             file.sync_all().map_err(local)?;
         }
-        Ok(offset)
+        Ok(bytes)
+    }
+
+    /// Sends WRITEs at increasing offsets, keeping up to `WINDOW` statuses
+    /// outstanding. Statuses may arrive in any order; the first failure stops
+    /// the file (remaining replies are abandoned with the connection).
+    fn upload_data(&mut self, file: &mut File, handle: &[u8]) -> Result<u64, Fault> {
+        let mut pending = HashSet::new();
+        let (mut offset, mut end) = (0u64, false);
+        let mut buffer = vec![0; CHUNK];
+        loop {
+            while !end && pending.len() < WINDOW {
+                let n = file.read(&mut buffer).map_err(local)?;
+                if n == 0 {
+                    end = true;
+                    break;
+                }
+                let mut data = Vec::new();
+                string(&mut data, handle);
+                data.extend(offset.to_be_bytes());
+                string(&mut data, &buffer[..n]);
+                pending.insert(self.send_request(6, &data)?);
+                offset = offset
+                    .checked_add(n as u64)
+                    .ok_or_else(|| transport("file offset overflow"))?;
+            }
+            if pending.is_empty() {
+                return Ok(offset);
+            }
+            let (id, packet) = self.reply()?;
+            if !pending.remove(&id) {
+                return Err(transport("response ID mismatch"));
+            }
+            packet.ok("write")?;
+        }
+    }
+
+    fn read_request(&mut self, handle: &[u8], offset: u64, len: u32) -> Result<ReadRequest, Fault> {
+        let mut data = Vec::new();
+        string(&mut data, handle);
+        data.extend(offset.to_be_bytes());
+        u32_bytes(&mut data, len);
+        let id = self.send_request(5, &data)?;
+        Ok(ReadRequest { id, offset, len })
+    }
+
+    /// Buffers one response, which must answer an outstanding READ.
+    fn buffer_reply(
+        &mut self,
+        queue: &VecDeque<ReadRequest>,
+        replies: &mut HashMap<u32, Packet>,
+    ) -> Result<(), Fault> {
+        let (id, packet) = self.reply()?;
+        if !queue.iter().any(|r| r.id == id) || replies.insert(id, packet).is_some() {
+            return Err(transport("response ID mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Pipelines READs while writing local data strictly sequentially.
+    /// `queue` is ordered by offset and only its front is consumed; replies
+    /// that arrive early are buffered (at most `WINDOW` packets). A short
+    /// read re-requests the remainder in place at the front. The window
+    /// starts at one request and grows with each data reply; past the size
+    /// reported by FSTAT, one request at a time probes for EOF.
+    fn download_data(
+        &mut self,
+        file: &mut File,
+        handle: &[u8],
+        size: Option<u64>,
+    ) -> Result<u64, Fault> {
+        let mut queue = VecDeque::new();
+        let mut replies = HashMap::new();
+        let (mut next, mut written, mut window, mut chunk) = (0u64, 0u64, 1, CHUNK as u32);
+        loop {
+            while queue.len() < window && (queue.is_empty() || size.is_none_or(|s| next < s)) {
+                queue.push_back(self.read_request(handle, next, chunk)?);
+                next = next
+                    .checked_add(chunk.into())
+                    .ok_or_else(|| transport("file offset overflow"))?;
+            }
+            let front: ReadRequest = queue[0];
+            let Some(packet) = replies.remove(&front.id) else {
+                self.buffer_reply(&queue, &mut replies)?;
+                continue;
+            };
+            if packet.kind == 101 && packet.status()?.0 == 1 {
+                // EOF at the lowest outstanding offset ends the file. Drain
+                // the later requests so the next request ID stays in sync.
+                queue.pop_front();
+                while queue.iter().any(|r| !replies.contains_key(&r.id)) {
+                    self.buffer_reply(&queue, &mut replies)?;
+                }
+                return Ok(written);
+            }
+            if packet.kind != 103 {
+                return Err(packet.error("read"));
+            }
+            let bytes = Decoder(&packet.body).string()?;
+            let n = bytes.len() as u32;
+            if bytes.is_empty() || bytes.len() > front.len as usize {
+                return Err(transport("invalid data length"));
+            }
+            file.write_all(bytes).map_err(local)?;
+            written += u64::from(n);
+            window = (window + 1).min(WINDOW);
+            if n < front.len {
+                let offset = front.offset + u64::from(n);
+                if size.is_none_or(|s| offset < s) {
+                    // The server limits reads; avoid a remainder per request.
+                    chunk = chunk.min(n.max(MIN_READ));
+                }
+                queue[0] = self.read_request(handle, offset, front.len - n)?;
+            } else {
+                queue.pop_front();
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::io::Cursor;
+    use std::rc::Rc;
 
     fn frame(kind: u8, id: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = ((payload.len() + 5) as u32).to_be_bytes().to_vec();
@@ -929,6 +1016,12 @@ mod tests {
     fn attrs(id: u32, mode: u32) -> Vec<u8> {
         let mut payload = 4u32.to_be_bytes().to_vec();
         payload.extend(mode.to_be_bytes());
+        frame(105, id, &payload)
+    }
+    fn sized(id: u32, size: u64) -> Vec<u8> {
+        let mut payload = 5u32.to_be_bytes().to_vec();
+        payload.extend(size.to_be_bytes());
+        payload.extend(0o100600u32.to_be_bytes());
         frame(105, id, &payload)
     }
     fn handle(id: u32) -> Vec<u8> {
@@ -955,6 +1048,304 @@ mod tests {
             u32_bytes(&mut payload, 0); // Attributes may be absent in READDIR.
         }
         frame(104, id, &payload)
+    }
+
+    /// An in-memory SFTP server that answers the requests the client really
+    /// sends. Replies are held until the client blocks on a read, then
+    /// released together (reversed when `reverse`), so every pipelined
+    /// request is outstanding at once and replies can arrive out of order.
+    #[derive(Default)]
+    struct Server {
+        file: Vec<u8>,
+        sized: bool,
+        max_read: Option<usize>,
+        fail_at: Option<u64>,
+        reverse: bool,
+        incoming: Vec<u8>,
+        held: Vec<Vec<u8>>,
+        released: VecDeque<u8>,
+        most_outstanding: usize,
+        log: Vec<(u8, u64)>,
+    }
+    impl Server {
+        fn handle(&mut self, packet: &[u8]) {
+            if packet[0] == 1 {
+                self.held.push(frame(2, 3, b"")); // VERSION
+                return;
+            }
+            let mut request = Decoder(&packet[1..]);
+            let id = request.number().unwrap();
+            let mut offset = 0;
+            if matches!(packet[0], 5 | 6) {
+                request.string().unwrap();
+                offset = u64::from_be_bytes(request.take(8).unwrap().try_into().unwrap());
+            }
+            self.log.push((packet[0], offset));
+            let failed = self.fail_at == Some(offset) && matches!(packet[0], 5 | 6);
+            let reply = match packet[0] {
+                3 => handle(id),
+                7 => status(id, 2),
+                8 if self.sized => sized(id, self.file.len() as u64),
+                8 => attrs(id, 0o100600),
+                4 | 10 => status(id, 0),
+                _ if failed => status(id, 4),
+                5 => {
+                    let start = offset as usize;
+                    let len = request.number().unwrap() as usize;
+                    if start >= self.file.len() {
+                        status(id, 1)
+                    } else {
+                        let n = len
+                            .min(self.max_read.unwrap_or(len))
+                            .min(self.file.len() - start);
+                        let mut payload = Vec::new();
+                        string(&mut payload, &self.file[start..start + n]);
+                        frame(103, id, &payload)
+                    }
+                }
+                6 => {
+                    let data = request.string().unwrap();
+                    let start = offset as usize;
+                    if self.file.len() < start + data.len() {
+                        self.file.resize(start + data.len(), 0);
+                    }
+                    self.file[start..start + data.len()].copy_from_slice(data);
+                    status(id, 0)
+                }
+                kind => panic!("unexpected request {kind}"),
+            };
+            self.held.push(reply);
+            self.most_outstanding = self.most_outstanding.max(self.held.len());
+        }
+    }
+    #[derive(Clone)]
+    struct Fake(Rc<RefCell<Server>>);
+    impl Write for Fake {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut server = self.0.borrow_mut();
+            server.incoming.extend_from_slice(buf);
+            while server.incoming.len() >= 4 {
+                let n = u32::from_be_bytes(server.incoming[..4].try_into().unwrap()) as usize;
+                if server.incoming.len() < 4 + n {
+                    break;
+                }
+                let packet: Vec<u8> = server.incoming.drain(..4 + n).skip(4).collect();
+                server.handle(&packet);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Read for Fake {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut server = self.0.borrow_mut();
+            if server.released.is_empty() {
+                let mut held = std::mem::take(&mut server.held);
+                if server.reverse {
+                    held.reverse();
+                }
+                server.released.extend(held.into_iter().flatten());
+            }
+            let n = buf.len().min(server.released.len());
+            for (byte, value) in buf.iter_mut().zip(server.released.drain(..n)) {
+                *byte = value;
+            }
+            Ok(n)
+        }
+    }
+    fn serve(server: Server) -> (Client<Fake, Fake>, Rc<RefCell<Server>>) {
+        let fake = Fake(Rc::new(RefCell::new(server)));
+        let state = fake.0.clone();
+        (Client::connect(fake.clone(), fake).unwrap(), state)
+    }
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|n| (n * 7 + n / 251) as u8).collect()
+    }
+
+    #[test]
+    fn pipelined_upload_keeps_window_full_and_accepts_out_of_order_statuses() {
+        let path = temp();
+        let content = pattern(40 * CHUNK + 123);
+        fs::write(&path, &content).unwrap();
+        let changed = AtomicBool::new(false);
+        let (mut upload, server) = serve(Server {
+            reverse: true,
+            ..Server::default()
+        });
+        assert_eq!(
+            upload.copy(true, &path, "/file", false, &changed).unwrap(),
+            content.len() as u64
+        );
+        let server = server.borrow();
+        assert_eq!(server.file, content);
+        assert_eq!(server.most_outstanding, WINDOW);
+        let writes: Vec<u64> = server
+            .log
+            .iter()
+            .filter(|(kind, _)| *kind == 6)
+            .map(|(_, offset)| *offset)
+            .collect();
+        assert_eq!(writes.len(), 41);
+        assert!(writes
+            .iter()
+            .enumerate()
+            .all(|(i, offset)| *offset == (i * CHUNK) as u64));
+        assert_eq!(server.log.last().unwrap().0, 4); // CLOSE after every status.
+        assert!(changed.load(Ordering::SeqCst));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pipelined_download_writes_sequentially_from_out_of_order_replies() {
+        for (sized, reverse) in [(true, true), (false, true), (true, false), (false, false)] {
+            let path = temp();
+            let content = pattern(40 * CHUNK + 123);
+            let changed = AtomicBool::new(false);
+            let (mut download, server) = serve(Server {
+                file: content.clone(),
+                sized,
+                reverse,
+                ..Server::default()
+            });
+            assert_eq!(
+                download
+                    .copy(false, &path, "/file", false, &changed)
+                    .unwrap(),
+                content.len() as u64
+            );
+            assert_eq!(fs::read(&path).unwrap(), content);
+            let server = server.borrow();
+            assert_eq!(server.most_outstanding, WINDOW);
+            let reads = server.log.iter().filter(|(kind, _)| *kind == 5).count();
+            if sized {
+                // One EOF probe after the reported size.
+                assert_eq!(reads, 42);
+            } else {
+                // Unsized files drain the EOF replies of the full window.
+                assert!((42..42 + WINDOW).contains(&reads), "{reads}");
+            }
+            assert_eq!(server.log.last().unwrap().0, 4);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn short_reads_rerequest_the_remainder_and_keep_pipelining() {
+        // Reads capped at or above MIN_READ shrink later requests so they
+        // return in full and the window fills; tinier caps stay correct.
+        for (sized, max_read, len, outstanding) in [
+            (true, 10_000, 40 * CHUNK + 77, WINDOW),
+            (false, 10_000, 40 * CHUNK + 77, WINDOW),
+            (true, 100, 3 * CHUNK + 77, 2),
+            (false, 1, CHUNK + 77, 2),
+        ] {
+            let path = temp();
+            let content = pattern(len);
+            let changed = AtomicBool::new(false);
+            let (mut download, server) = serve(Server {
+                file: content.clone(),
+                sized,
+                max_read: Some(max_read),
+                reverse: true,
+                ..Server::default()
+            });
+            assert_eq!(
+                download
+                    .copy(false, &path, "/file", false, &changed)
+                    .unwrap(),
+                content.len() as u64
+            );
+            assert_eq!(fs::read(&path).unwrap(), content);
+            let most = server.borrow().most_outstanding;
+            assert!(most >= outstanding, "{max_read}: {most}");
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn error_status_inside_the_window_stops_the_file_without_close() {
+        let failure = (5 * CHUNK) as u64;
+        let path = temp();
+        let content = pattern(40 * CHUNK);
+        fs::write(&path, &content).unwrap();
+        let changed = AtomicBool::new(false);
+        let (mut upload, server) = serve(Server {
+            reverse: true,
+            fail_at: Some(failure),
+            ..Server::default()
+        });
+        let error = upload
+            .copy(true, &path, "/file", false, &changed)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Remote, "{error:?}");
+        assert!(changed.load(Ordering::SeqCst));
+        let log = server.borrow().log.clone();
+        assert!(!log.iter().any(|(kind, _)| *kind == 4));
+        // Each success before the failure refilled the window; the rest of
+        // the file was never sent.
+        let writes = log.iter().filter(|(kind, _)| *kind == 6).count();
+        assert!((WINDOW..40).contains(&writes), "{writes}");
+        fs::remove_file(&path).unwrap();
+
+        for reverse in [true, false] {
+            let changed = AtomicBool::new(false);
+            let (mut download, server) = serve(Server {
+                file: content.clone(),
+                sized: true,
+                reverse,
+                fail_at: Some(failure),
+                ..Server::default()
+            });
+            let error = download
+                .copy(false, &path, "/file", false, &changed)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Remote, "{error:?}");
+            assert!(changed.load(Ordering::SeqCst));
+            // Data before the failed offset is written in order; nothing after.
+            assert_eq!(fs::read(&path).unwrap(), &content[..failure as usize]);
+            assert!(!server.borrow().log.iter().any(|(kind, _)| *kind == 4));
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn unknown_reply_ids_and_oversized_reads_fail_pipelined_transfers() {
+        let path = temp();
+        let changed = AtomicBool::new(false);
+        let mut data = Vec::new();
+        string(&mut data, b"abc");
+        // READ 3 is the only outstanding request; a reply for ID 4 is invalid.
+        let mut download = client(vec![handle(1), sized(2, 3), frame(103, 4, &data)]);
+        assert_eq!(
+            download
+                .copy(false, &path, "/file", false, &changed)
+                .unwrap_err()
+                .code,
+            ErrorCode::Transport
+        );
+        // A READ reply longer than requested is rejected.
+        let mut long = Vec::new();
+        string(&mut long, &vec![0; CHUNK + 1]);
+        let mut oversized = client(vec![handle(1), sized(2, 3), frame(103, 3, &long)]);
+        assert_eq!(
+            oversized
+                .copy(false, &path, "/file", true, &changed)
+                .unwrap_err()
+                .code,
+            ErrorCode::Transport
+        );
+        fs::write(&path, b"abc").unwrap();
+        let mut upload = client(vec![status(1, 2), handle(2), sized(3, 0), status(5, 0)]);
+        assert_eq!(
+            upload
+                .copy(true, &path, "/file", false, &changed)
+                .unwrap_err()
+                .code,
+            ErrorCode::Transport
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1025,7 +1416,7 @@ mod tests {
             upload_tree(&mut Vec::new(), &root, "/tree", false, 0, deadline)
                 .unwrap_err()
                 .code,
-            "validation"
+            ErrorCode::Validation
         );
         let mut plan = Vec::new();
         upload_tree(&mut plan, &root, "/tree", true, 0, deadline).unwrap();
@@ -1110,7 +1501,7 @@ mod tests {
             attrs(16, 0o100600),
             attrs(17, 0o100600),
             handle(18),
-            attrs(19, 0o100600),
+            sized(19, 3),
             {
                 let mut p = Vec::new();
                 string(&mut p, b"abc");
@@ -1119,7 +1510,7 @@ mod tests {
             status(21, 1),
             status(22, 0),
             handle(23),
-            attrs(24, 0o100600),
+            sized(24, 5),
             {
                 let mut p = Vec::new();
                 string(&mut p, b"12345");
@@ -1163,7 +1554,7 @@ mod tests {
                     .download_tree(&mut Vec::new(), &root, "/tree", 0)
                     .unwrap_err()
                     .code,
-                "validation"
+                ErrorCode::Validation
             );
             assert!(!root.exists());
         }
@@ -1174,7 +1565,7 @@ mod tests {
                 .download_tree(&mut Vec::new(), &root, "/link", 0)
                 .unwrap_err()
                 .code,
-            "validation"
+            ErrorCode::Validation
         );
         let mut duplicate = client(vec![
             attrs(1, 0o040700),
@@ -1191,7 +1582,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             unique_destinations(&plan, false).unwrap_err().code,
-            "validation"
+            ErrorCode::Validation
         );
         assert!(!root.exists());
         #[cfg(windows)]
@@ -1234,7 +1625,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(15),
             )
             .unwrap_err();
-        assert_eq!(error.code, "conflict");
+        assert_eq!(error.code, ErrorCode::Conflict);
         assert!(error.message.contains("completed 1 files, 3 bytes"));
         assert!(changed.load(Ordering::SeqCst));
         assert_eq!(upload.id, 6); // The third source was never attempted.
@@ -1248,7 +1639,7 @@ mod tests {
         let changed = AtomicBool::new(false);
         assert_eq!(
             local_directory(&path, &changed).unwrap_err().code,
-            "validation"
+            ErrorCode::Validation
         );
         for mode in [0o100600, 0o120777] {
             assert_eq!(
@@ -1256,7 +1647,7 @@ mod tests {
                     .directory("/dest", &changed)
                     .unwrap_err()
                     .code,
-                "validation"
+                ErrorCode::Validation
             );
         }
         assert!(!changed.load(Ordering::SeqCst));
@@ -1272,7 +1663,7 @@ mod tests {
             upload_tree(&mut Vec::new(), &root, "/tree", true, 0, deadline)
                 .unwrap_err()
                 .code,
-            "timeout"
+            ErrorCode::Timeout
         );
         let plan = vec![Entry {
             local: root.clone(),
@@ -1285,7 +1676,7 @@ mod tests {
                 .copy_plan(plan, false, false, &changed, deadline)
                 .unwrap_err()
                 .code,
-            "timeout"
+            ErrorCode::Timeout
         );
         assert!(!root.exists());
         assert!(!changed.load(Ordering::SeqCst));
@@ -1305,13 +1696,13 @@ mod tests {
                 .copy(false, &path, "/file", false, &changed)
                 .unwrap_err()
                 .code,
-            "conflict"
+            ErrorCode::Conflict
         );
         assert!(!changed.load(Ordering::SeqCst));
         assert_eq!(fs::metadata(&path).unwrap().len(), (CHUNK * 2) as u64);
         let mut download = client(vec![
             handle(1),
-            attrs(2, 0o100600),
+            sized(2, content.len() as u64),
             frame(103, 3, &data),
             status(4, 1),
             status(5, 0),
@@ -1372,7 +1763,7 @@ mod tests {
                 .copy(true, &path, "/file", false, &changed)
                 .unwrap_err()
                 .code,
-            "conflict"
+            ErrorCode::Conflict
         );
         assert!(!changed.load(Ordering::SeqCst));
         let mut failed = client(vec![
@@ -1386,7 +1777,7 @@ mod tests {
                 .copy(true, &path, "/file", false, &changed)
                 .unwrap_err()
                 .code,
-            "remote"
+            ErrorCode::Remote
         );
         assert!(changed.load(Ordering::SeqCst));
         fs::remove_file(path).unwrap();
@@ -1402,7 +1793,7 @@ mod tests {
                 .copy(false, &path, "/directory", false, &changed)
                 .unwrap_err()
                 .code,
-            "validation"
+            ErrorCode::Validation
         );
         assert!(!path.exists());
     }
@@ -1420,7 +1811,7 @@ mod tests {
         let mut mismatched = client(vec![handle(99)]);
         assert_eq!(
             mismatched.open("/file", READ).unwrap_err().code,
-            "transport"
+            ErrorCode::Transport
         );
         let path = temp();
         let changed = AtomicBool::new(false);
@@ -1434,7 +1825,7 @@ mod tests {
                 .copy(false, &path, "/file", false, &changed)
                 .unwrap_err()
                 .code,
-            "transport"
+            ErrorCode::Transport
         );
         fs::remove_file(path).unwrap();
     }
@@ -1459,9 +1850,9 @@ mod tests {
         let connection: config::Connection =
             serde_json::from_str(r#"{"local_forward":["8080:host:80"]}"#).unwrap();
         for (host, code, ambiguous) in [
-            ("before", "timeout", false),
-            ("after-open", "timeout", true),
-            ("denied", "transport", false),
+            ("before", ErrorCode::Timeout, false),
+            ("after-open", ErrorCode::Timeout, true),
+            ("denied", ErrorCode::Transport, false),
         ] {
             let cli = Cli::try_parse_from([
                 "shell-cli",
@@ -1473,7 +1864,7 @@ mod tests {
                 "/tmp/file",
             ])
             .unwrap();
-            let mut reply = Reply::new("upload", host, Some("debug"));
+            let mut reply = Reply::new(ActionKind::Upload, host, Some("debug"));
             let started = Instant::now();
             let error = execute(&exe, &connection, &cli, &mut reply).unwrap_err();
             assert_eq!(error.code, code, "{error:?}");

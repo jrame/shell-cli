@@ -22,7 +22,7 @@ function Invoke-TestCli {
 function Wait-Screen {
     param([string]$Pattern)
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        $read = Invoke-TestCli -CliArgs @('read', $SshHost, $sessionName, '--history', '100')
+        $read = Invoke-TestCli -CliArgs @('read', $sessionName, '--host', $SshHost, '--history', '100')
         if ($read.screen -match $Pattern) { return $read }
         Start-Sleep -Milliseconds 100
     }
@@ -94,10 +94,10 @@ try {
         '--bytes', $viewerBytes, '--width', '90', '--height', '28')
     if ($viewerReply.id -ne $opened.id) { throw 'Viewer IPC changed identity' }
     # Dropping the viewer connection must leave the same shell alive.
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'printenv SHELL_CLI_VIEWER', '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'printenv SHELL_CLI_VIEWER', '--enter')
     $null = Wait-Screen -Pattern '(?m)^shared_viewer_ok[ \t]*\r?$'
     if ($Headed) {
-        $shown = Invoke-TestCli -CliArgs @('show', $SshHost, $sessionName)
+        $shown = Invoke-TestCli -CliArgs @('show', $sessionName, '--host', $SshHost)
         if ($shown.id -ne $opened.id) { throw 'Show changed the session identity' }
         Start-Sleep -Milliseconds 500
         $views = Get-CimInstance Win32_Process | Where-Object {
@@ -105,15 +105,15 @@ try {
         }
         if (!$views) { throw 'No visible display process survived attachment' }
         $views | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction Stop }
-        $status = Invoke-TestCli -CliArgs @('status', $SshHost, $sessionName)
+        $status = Invoke-TestCli -CliArgs @('status', $sessionName, '--host', $SshHost)
         if ($status.pane_dead -or $status.id -ne $opened.id) { throw 'Viewer termination closed SSH' }
     }
     $marker = 'shell_cli_' + [guid]::NewGuid().ToString('N')
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', "export SHELL_CLI_SMOKE=$marker", '--enter')
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'printenv SHELL_CLI_SMOKE', '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', "export SHELL_CLI_SMOKE=$marker", '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'printenv SHELL_CLI_SMOKE', '--enter')
     $found = $false
     for ($attempt = 0; $attempt -lt 10; $attempt++) {
-        $read = Invoke-TestCli -CliArgs @('read', $SshHost, $sessionName, '--history', '20')
+        $read = Invoke-TestCli -CliArgs @('read', $sessionName, '--host', $SshHost, '--history', '20')
         if ($read.screen -match ('(?m)^' + [regex]::Escape($marker) + '[ \t]*\r?$')) {
             $found = $true
             break
@@ -121,36 +121,36 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if (!$found) { throw 'The shell did not preserve the environment variable between calls' }
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'cd /tmp', '--enter')
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'pwd', '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'cd /tmp', '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'pwd', '--enter')
     $null = Wait-Screen -Pattern '(?m)^/tmp[ \t]*\r?$'
-    $null = Invoke-TestCli -CliArgs @('resize', $SshHost, $sessionName, '100', '30')
-    $status = Invoke-TestCli -CliArgs @('status', $SshHost, $sessionName)
+    $null = Invoke-TestCli -CliArgs @('resize', $sessionName, '--host', $SshHost, '100', '30')
+    $status = Invoke-TestCli -CliArgs @('status', $sessionName, '--host', $SshHost)
     if ($status.size.width -ne 100 -or $status.size.height -ne 30) {
         throw 'The terminal dimensions did not update'
     }
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'stty size', '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'stty size', '--enter')
     $null = Wait-Screen -Pattern '(?m)^30 100[ \t]*\r?$'
-    $null = Invoke-TestCli -CliArgs @('keys', $SshHost, $sessionName, 'Ctrl-L')
+    $null = Invoke-TestCli -CliArgs @('keys', $sessionName, '--host', $SshHost, 'Ctrl-L')
 
     # A foreground command must be interruptible through the same terminal.
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'sleep 30', '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'sleep 30', '--enter')
     Start-Sleep -Milliseconds 200
-    $null = Invoke-TestCli -CliArgs @('keys', $SshHost, $sessionName, 'Ctrl-C')
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'echo interrupted_ok', '--enter')
+    $null = Invoke-TestCli -CliArgs @('keys', $sessionName, '--host', $SshHost, 'Ctrl-C')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'echo interrupted_ok', '--enter')
     $null = Wait-Screen -Pattern '(?m)^interrupted_ok[ \t]*\r?$'
 
     # Exercise an actual full-screen editor, then verify the saved bytes.
     # Keep a real display attached during vi. Earlier coverage stopped displays
     # before reaching this step, which missed failures in the polling viewer.
     if ($Headed) {
-        $null = Invoke-TestCli -CliArgs @('show', $SshHost, $sessionName)
+        $null = Invoke-TestCli -CliArgs @('show', $sessionName, '--host', $SshHost)
         Start-Sleep -Milliseconds 300
     }
     $remoteFile = '/tmp/' + $sessionName + '.txt'
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', "vi $remoteFile", '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', "vi $remoteFile", '--enter')
     $null = Wait-Screen -Pattern '(?m)^~'
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'ieditor_saved_ok')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'ieditor_saved_ok')
     $null = Wait-Screen -Pattern '(?m)^editor_saved_ok[ \t]*\r?$'
     if ($Headed) {
         Start-Sleep -Milliseconds 1500
@@ -160,10 +160,10 @@ try {
         if (!$views) { throw 'The visible display exited while vi was active' }
     }
     # Escape may have no visible terminal reaction; its delivery is sufficient.
-    $null = Invoke-TestCli -CliArgs @('keys', $SshHost, $sessionName, '--async', 'Escape')
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', ':wq', '--enter')
+    $null = Invoke-TestCli -CliArgs @('keys', $sessionName, '--host', $SshHost, '--async', 'Escape')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', ':wq', '--enter')
     Start-Sleep -Milliseconds 200
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', "cat $remoteFile; rm -f $remoteFile", '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', "cat $remoteFile; rm -f $remoteFile", '--enter')
     $null = Wait-Screen -Pattern '(?m)^editor_saved_ok[ \t]*\r?$'
 
     if ($Headed) {
@@ -174,14 +174,14 @@ try {
         $views | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction Stop }
     }
 
-    $null = Invoke-TestCli -CliArgs @('send', $SshHost, $sessionName, '--text', 'exit', '--enter')
+    $null = Invoke-TestCli -CliArgs @('send', $sessionName, '--host', $SshHost, '--text', 'exit', '--enter')
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        $status = Invoke-TestCli -CliArgs @('status', $SshHost, $sessionName)
+        $status = Invoke-TestCli -CliArgs @('status', $sessionName, '--host', $SshHost)
         if ($status.pane_dead) { break }
         Start-Sleep -Milliseconds 100
     }
     if (!$status.pane_dead) { throw 'SSH exit was not detected' }
-    $closed = Invoke-TestCli -ExpectedExit 3 -CliArgs @('send', $SshHost, $sessionName,
+    $closed = Invoke-TestCli -ExpectedExit 3 -CliArgs @('send', $sessionName, '--host', $SshHost,
         '--text', 'echo must_not_run', '--enter')
     if ($closed.error.code -ne 'session_closed' -or $closed.delivery -ne 'not_sent') {
         throw 'Input was not rejected after disconnect'
@@ -193,8 +193,8 @@ finally {
             $_.Name -eq 'shell.exe' -and $_.CommandLine -like "*__view-session*$sessionName*"
         } | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
     }
-    $null = Invoke-TestCli -CliArgs @('close', $SshHost, $sessionName)
+    $null = Invoke-TestCli -CliArgs @('close', $sessionName, '--host', $SshHost)
 }
-$missing = Invoke-TestCli -ExpectedExit 4 -CliArgs @('status', $SshHost, $sessionName)
+$missing = Invoke-TestCli -ExpectedExit 4 -CliArgs @('status', $sessionName, '--host', $SshHost)
 if ($missing.error.code -ne 'session_not_found') { throw 'The closed session is still present' }
 Write-Output "PASS: viewer IPC/shared shell/detach, SSH, detached open/list, duplicate/UUID guards, shell persistence, remote resize, Ctrl-C, vi, disconnect, close ($SshHost)"

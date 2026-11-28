@@ -1,5 +1,12 @@
 use super::*;
 
+fn test_transfer() -> TransferConnection {
+    TransferConnection {
+        ssh: PathBuf::from("ssh"),
+        connection: config::Connection::default(),
+    }
+}
+
 #[test]
 fn stale_cleanup_preserves_a_replacement_generation() {
     let dir = std::env::temp_dir().join(format!("shell-cli-cleanup-{}", Uuid::new_v4()));
@@ -11,8 +18,7 @@ fn stale_cleanup_preserves_a_replacement_generation() {
         id: Uuid::new_v4().to_string(),
         token: "test".into(),
         port: 1,
-        owner_lock: true,
-        transfer: None,
+        transfer: test_transfer(),
     };
     let bytes = serde_json::to_vec(&entry).unwrap();
     fs::write(&path, &bytes).unwrap();
@@ -30,7 +36,10 @@ fn screen_wait_requires_reaction_then_quiet_and_is_bounded() {
     let deadline = start + Duration::from_secs(1);
     let mut activity = OutputActivity::default();
     assert_eq!(activity.outcome(0, deadline, start + SCREEN_QUIET), None);
-    assert_eq!(activity.outcome(0, deadline, deadline), Some("timeout"));
+    assert_eq!(
+        activity.outcome(0, deadline, deadline),
+        Some(WaitStatus::Timeout)
+    );
 
     activity.record(start + Duration::from_millis(100));
     assert_eq!(
@@ -39,7 +48,7 @@ fn screen_wait_requires_reaction_then_quiet_and_is_bounded() {
     );
     assert_eq!(
         activity.outcome(0, deadline, start + Duration::from_millis(300)),
-        Some("quiet")
+        Some(WaitStatus::Quiet)
     );
     // Output already present before delivery cannot count as a reaction.
     assert_eq!(
@@ -54,11 +63,14 @@ fn screen_wait_requires_reaction_then_quiet_and_is_bounded() {
             None
         );
     }
-    assert_eq!(activity.outcome(0, deadline, deadline), Some("timeout"));
+    assert_eq!(
+        activity.outcome(0, deadline, deadline),
+        Some(WaitStatus::Timeout)
+    );
     // Even a late poll cannot call quiet reached after the deadline success.
     assert_eq!(
         activity.outcome(0, deadline, deadline + SCREEN_QUIET),
-        Some("timeout")
+        Some(WaitStatus::Timeout)
     );
 }
 
@@ -71,8 +83,7 @@ fn sync_transport_allows_owner_to_return_wait_timeout_and_screen() {
         id: Uuid::new_v4().to_string(),
         token: "test".into(),
         port: listener.local_addr().unwrap().port(),
-        owner_lock: false,
-        transfer: None,
+        transfer: test_transfer(),
     };
     let action = Action::Send {
         host: entry.host.clone(),
@@ -90,20 +101,23 @@ fn sync_transport_allows_owner_to_return_wait_timeout_and_screen() {
         let req: Request = read_frame(&stream).unwrap();
         assert_eq!(req.timeout, 1);
         thread::sleep(Duration::from_millis(1100));
-        let mut reply = Reply::new("send", "lab", Some("debug"));
-        reply.delivery = "acknowledged".into();
+        let mut reply = Reply::new(ActionKind::Send, "lab", Some("debug"));
+        reply.delivery = Delivery::Acknowledged;
         reply.screen = Some("partial output".into());
-        reply.screen_mode = Some("delta".into());
-        reply.wait_status = Some("timeout".into());
-        apply_fault(&mut reply, fault("timeout", "screen wait deadline", 6));
+        reply.screen_mode = Some(ScreenMode::Delta);
+        reply.wait_status = Some(WaitStatus::Timeout);
+        apply_fault(
+            &mut reply,
+            fault(ErrorCode::Timeout, "screen wait deadline"),
+        );
         write_frame(&mut stream, &reply).unwrap();
     });
     let reply = request(&entry, action, 1).unwrap();
     owner.join().unwrap();
-    assert_eq!(reply.delivery, "acknowledged");
-    assert_eq!(reply.wait_status.as_deref(), Some("timeout"));
+    assert_eq!(reply.delivery, Delivery::Acknowledged);
+    assert_eq!(reply.wait_status, Some(WaitStatus::Timeout));
     assert_eq!(reply.screen.as_deref(), Some("partial output"));
-    assert_eq!(reply.error.unwrap().code, "timeout");
+    assert_eq!(reply.error.unwrap().code, ErrorCode::Timeout);
 }
 
 fn delta_after(parser: &mut vt100::Parser, bytes: &[u8]) -> Option<(String, Vec<bool>)> {
@@ -146,11 +160,11 @@ fn live_shell_commands_return_deltas() {
     };
     let mut terminal = Terminal::open(&config).unwrap();
     thread::sleep(Duration::from_millis(500));
-    let mut reply = Reply::new("read", &config.host, Some(&config.session));
+    let mut reply = Reply::new(ActionKind::Read, &config.host, Some(&config.session));
     terminal
         .snapshot(0, Some(ScreenMode::Delta), &mut reply)
         .unwrap();
-    assert_eq!(reply.screen_mode.as_deref(), Some("full"));
+    assert_eq!(reply.screen_mode, Some(ScreenMode::Full));
     for command in [
         "printf \"quiet_ok\\n\"\r",
         "cd /tmp\r",
@@ -167,8 +181,8 @@ fn live_shell_commands_return_deltas() {
             .snapshot(0, Some(ScreenMode::Delta), &mut reply)
             .unwrap();
         assert_eq!(
-            reply.screen_mode.as_deref(),
-            Some("delta"),
+            reply.screen_mode,
+            Some(ScreenMode::Delta),
             "{:?}",
             reply.screen
         );
@@ -311,42 +325,25 @@ fn open_lock_serializes_different_hosts_and_releases_after_drop() {
     let first = lock(&path).unwrap();
     let contender = path.clone();
     assert_eq!(
-        thread::spawn(move || lock(&contender).err().unwrap().code)
-            .join()
-            .unwrap(),
-        "conflict"
+        thread::spawn(move || {
+            lock_within(&contender, Duration::from_millis(50))
+                .err()
+                .unwrap()
+                .code
+        })
+        .join()
+        .unwrap(),
+        ErrorCode::Conflict
     );
+    // A short-lived holder delays a waiting contender instead of failing it.
+    let contender = path.clone();
+    let waiter = thread::spawn(move || lock(&contender).map(drop).map_err(|e| e.code));
+    thread::sleep(Duration::from_millis(200));
     drop(first);
+    assert_eq!(waiter.join().unwrap(), Ok(()));
     drop(lock(&path).unwrap());
     fs::remove_file(path.with_extension("lock")).unwrap();
     fs::remove_dir(dir).unwrap();
-}
-
-#[test]
-fn cli_argument_scanner_skips_connection_and_screen_option_values() {
-    let args = cli_args(
-        [
-            "shell",
-            "--profile",
-            "lab",
-            "-p",
-            "2222",
-            "read",
-            "old-host",
-            "debug",
-            "--screen",
-            "delta",
-            "-L8080:localhost:80",
-            "--config=config.json",
-        ]
-        .map(std::ffi::OsString::from)
-        .to_vec(),
-    )
-    .unwrap();
-    let cli = Cli::try_parse_from(args).unwrap();
-    assert!(
-        matches!(cli.command, Action::Read { host, session, screen: ScreenMode::Delta, .. } if host == "old-host" && session == "debug")
-    );
 }
 
 #[test]
@@ -383,7 +380,150 @@ fn viewer_protocol_roundtrip() {
     let req = br#"{"token":"test","timeout":2,"action":{"View":{"host":"user@example","session":"debug","id":"742e3019-1f56-43ef-913e-876231b1f556","bytes":[101,13],"width":90,"height":28}}}
 "#;
     let parsed = read_frame::<Request>(&req[..]).unwrap();
-    assert!(matches!(parsed.action, Action::View { width: 90, .. }));
+    assert!(matches!(
+        parsed.action,
+        Action::View {
+            width: 90,
+            screen_revision: None,
+            ..
+        }
+    ));
+    let req = br#"{"token":"test","timeout":2,"action":{"View":{"host":"user@example","session":"debug","id":"742e3019-1f56-43ef-913e-876231b1f556","bytes":[],"width":90,"height":28,"screen_revision":7}}}
+"#;
+    let parsed = read_frame::<Request>(&req[..]).unwrap();
+    assert!(matches!(
+        parsed.action,
+        Action::View {
+            screen_revision: Some(7),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn slow_clients_do_not_delay_requests_reaching_the_owner_loop() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (acceptor, requests) = accept_requests(listener).unwrap();
+    // One idle connection and one stalled inside its request frame.
+    let _idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut stalled = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stalled.write_all(br#"{"token":"#).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let entry = Entry {
+        host: "lab".into(),
+        session: "debug".into(),
+        id: Uuid::new_v4().to_string(),
+        token: "test".into(),
+        port,
+        transfer: test_transfer(),
+    };
+    let started = Instant::now();
+    let client = thread::spawn(move || {
+        request(
+            &entry,
+            Action::Status {
+                host: entry.host.clone(),
+                session: entry.session.clone(),
+            },
+            5,
+        )
+    });
+    let (req, responder) = requests
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(matches!(req.action, Action::Status { .. }));
+    let mut reply = Reply::new(ActionKind::Status, "lab", Some("debug"));
+    reply.id = Some("owner".into());
+    responder
+        .send(reply)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(client.join().unwrap().unwrap().id.as_deref(), Some("owner"));
+    // After its read timeout the stalled client is dropped without a request.
+    stalled
+        .set_read_timeout(Some(IO_TIMEOUT + Duration::from_secs(3)))
+        .unwrap();
+    let mut byte = [0; 1];
+    assert!(!matches!(stalled.read(&mut byte), Ok(n) if n > 0));
+    assert!(requests.try_recv().is_err());
+    // Dropping the acceptor closes the listener.
+    drop(acceptor);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
+        assert!(Instant::now() < deadline, "listener stayed open");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn orphan_cleanup_removes_stale_sidecars_and_keeps_live_ones() {
+    let dir = std::env::temp_dir().join(format!("shell-cli-orphans-{}", Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let live = entry_path(&dir, "lab", "live");
+    let stale = entry_path(&dir, "lab", "stale");
+    let starting = entry_path(&dir, "lab", "starting");
+    let busy = entry_path(&dir, "lab", "busy");
+    fs::write(&live, b"{}").unwrap();
+    for path in [&live, &stale] {
+        drop(lock(path).unwrap());
+        assert!(owner_stopped(path).unwrap());
+    }
+    // Held without a record: an owner before publication, an active operation.
+    let owner = hold_owner_lock(&starting).unwrap();
+    let operation = lock(&busy).unwrap();
+    let global = dir.join("open-global");
+    drop(lock(&global).unwrap());
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let temp = |path: &Path, suffix: &str, modified: SystemTime| {
+        let path = path.with_extension(format!("{}.{suffix}", Uuid::new_v4()));
+        File::create(&path).unwrap().set_modified(modified).unwrap();
+        path
+    };
+    let old_ready = temp(&stale, "ready", old);
+    let old_writing = temp(&live, "writing", old);
+    let fresh_startup = temp(&stale, "startup", SystemTime::now());
+    let unrelated = dir.join("notes.txt");
+    fs::write(&unrelated, b"keep").unwrap();
+
+    remove_orphans(&dir);
+    for kept in [
+        live.clone(),
+        live.with_extension("lock"),
+        live.with_extension("owner"),
+        starting.with_extension("owner"),
+        busy.with_extension("lock"),
+        global.with_extension("lock"),
+        fresh_startup.clone(),
+        unrelated.clone(),
+    ] {
+        assert!(kept.exists(), "{}", kept.display());
+    }
+    for removed in [
+        stale.with_extension("lock"),
+        stale.with_extension("owner"),
+        old_ready,
+        old_writing,
+    ] {
+        assert!(!removed.exists(), "{}", removed.display());
+    }
+    // Sidecars of the active operation and owner remain usable locks.
+    assert!(!owner_stopped(&starting).unwrap());
+    assert_eq!(
+        lock_within(&busy, Duration::ZERO).err().unwrap().code,
+        ErrorCode::Conflict
+    );
+
+    // Once released without a record, they are orphans too.
+    drop(owner);
+    drop(operation);
+    remove_orphans(&dir);
+    assert!(!starting.with_extension("owner").exists());
+    assert!(!busy.with_extension("lock").exists());
+    assert!(global.with_extension("lock").exists());
+    fs::remove_dir_all(dir).unwrap();
 }
 #[test]
 fn protocol_rejects_incomplete_frames() {
@@ -399,8 +539,7 @@ fn close_without_id_keeps_delivery_unknown_when_reply_is_lost() {
         id: Uuid::new_v4().to_string(),
         token: "test".into(),
         port: listener.local_addr().unwrap().port(),
-        owner_lock: false,
-        transfer: None,
+        transfer: test_transfer(),
     };
     let owner = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
@@ -424,9 +563,9 @@ fn close_without_id_keeps_delivery_unknown_when_reply_is_lost() {
     .unwrap();
     owner.join().unwrap();
     assert!(error.unknown);
-    let mut reply = Reply::new("close", &entry.host, Some(&entry.session));
+    let mut reply = Reply::new(ActionKind::Close, &entry.host, Some(&entry.session));
     apply_fault(&mut reply, error);
-    assert_eq!(reply.delivery, "unknown");
+    assert_eq!(reply.delivery, Delivery::Unknown);
 }
 
 #[test]

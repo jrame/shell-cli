@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -165,12 +164,12 @@ fn transfer_paths_are_validated_before_transport() {
 
 #[test]
 fn unsupported_keys_are_rejected_before_transport() {
-    validation(invoke(&["keys", "example", "session", "not-a-key"], None));
+    validation(invoke(&["keys", "session", "not-a-key"], None));
 }
 
 #[test]
 fn stdin_must_be_bounded_valid_text() {
-    let args = ["send", "example", "session", "--stdin"];
+    let args = ["send", "session", "--host", "example", "--stdin"];
     validation(invoke(&args, Some(&[0xff, 0xfe])));
     validation(invoke(&args, Some(b"text\0hidden")));
     validation(invoke(&args, Some(&vec![b'x'; 16_385])));
@@ -191,7 +190,7 @@ fn headed_and_show_validate_targets_before_transport() {
         &["open", "session", "host;injected", "--headed"],
         None,
     ));
-    validation(invoke(&["show", "example", "../session"], None));
+    validation(invoke(&["show", "../session", "--host", "example"], None));
     let output = invoke(&["--help"], None);
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(reply["screen"].as_str().unwrap().contains("show"));
@@ -228,21 +227,13 @@ fn session_id_option_is_removed_from_the_cli() {
 fn close_by_name_cleans_stopped_owner_and_pins_running_owner() {
     let state = std::env::temp_dir().join(format!("shell-cli-close-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&state).unwrap();
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    "example".hash(&mut hash);
-    "debug".hash(&mut hash);
-    let path = state.join(format!("{:016x}.json", hash.finish()));
     let new_id = uuid::Uuid::new_v4().to_string();
-    // A released loopback port simulates an owner that has stopped.
+    // An unheld lifetime lock means the owner has stopped.
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let metadata = serde_json::json!({
-        "host": "example", "session": "debug", "id": new_id,
-        "token": "test", "port": port
-    });
-    std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-    let closed = invoke_in_state(&["close", "example", "debug"], None, Some(&state));
+    let path = metadata(&state, "example", "debug", port, &new_id);
+    let closed = invoke_in_state(&["close", "debug", "--host", "example"], None, Some(&state));
     assert_eq!(closed.status.code(), Some(0), "{:?}", closed.stdout);
     let reply: Value = serde_json::from_slice(&closed.stdout).unwrap();
     assert_eq!(reply["id"], new_id);
@@ -250,11 +241,16 @@ fn close_by_name_cleans_stopped_owner_and_pins_running_owner() {
     assert!(reply["error"].is_null());
     assert!(!path.exists());
 
-    // A running owner from an older binary still requires an ID on the wire.
+    // Closing a running owner by name sends the recorded ID, pinning its generation.
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let mut metadata = metadata;
-    metadata["port"] = listener.local_addr().unwrap().port().into();
-    std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let path = metadata(
+        &state,
+        "example",
+        "debug",
+        listener.local_addr().unwrap().port(),
+        &new_id,
+    );
+    let lifetime = hold_owner(&path);
     let owner_id = new_id.clone();
     let owner = std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
@@ -274,8 +270,9 @@ fn close_by_name_cleans_stopped_owner_and_pins_running_owner() {
         });
         writeln!(stream, "{reply}").unwrap();
     });
-    let closed = invoke_in_state(&["close", "example", "debug"], None, Some(&state));
+    let closed = invoke_in_state(&["close", "debug", "--host", "example"], None, Some(&state));
     owner.join().unwrap();
+    drop(lifetime);
     assert_eq!(closed.status.code(), Some(0), "{:?}", closed.stdout);
     let reply: Value = serde_json::from_slice(&closed.stdout).unwrap();
     assert_eq!(reply["id"], new_id);
@@ -284,19 +281,40 @@ fn close_by_name_cleans_stopped_owner_and_pins_running_owner() {
 }
 
 fn metadata(state: &Path, host: &str, name: &str, port: u16, id: &str) -> std::path::PathBuf {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    host.hash(&mut hash);
-    name.hash(&mut hash);
-    let path = state.join(format!("{:016x}.json", hash.finish()));
+    // Mirrors `entry_path`: FNV-1a 64 over length-prefixed (host, session).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for field in [host, name] {
+        let len = (field.len() as u64).to_le_bytes();
+        for byte in len.iter().chain(field.as_bytes()) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    let path = state.join(format!("{hash:016x}.json"));
     std::fs::write(
         &path,
         serde_json::to_vec(&serde_json::json!({
-            "host": host, "session": name, "id": id, "token": "test", "port": port
+            "host": host, "session": name, "id": id, "token": "test", "port": port,
+            "transfer": {"ssh": "ssh", "connection": {}}
         }))
         .unwrap(),
     )
     .unwrap();
     path
+}
+
+/// Simulate a running owner by holding its lifetime lock.
+fn hold_owner(path: &Path) -> std::fs::File {
+    use fs2::FileExt;
+    let owner = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("owner"))
+        .unwrap();
+    owner.try_lock_exclusive().unwrap();
+    owner
 }
 
 #[test]
@@ -306,13 +324,14 @@ fn session_only_commands_automatically_pin_owner_identity() {
     std::fs::create_dir(&state).unwrap();
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    metadata(
+    let path = metadata(
         &state,
         "user@example",
         "debug",
         listener.local_addr().unwrap().port(),
         &id,
     );
+    let lifetime = hold_owner(&path);
     let owner_id = id.clone();
     let owner = std::thread::spawn(move || {
         for (index, variant) in [
@@ -343,11 +362,18 @@ fn session_only_commands_automatically_pin_owner_identity() {
             if variant == "Resize" {
                 assert_eq!(action["async_mode"], index == 8);
             }
+            let wait_status = match (variant, index) {
+                ("Send" | "Keys" | "Resize", 6..=8) => Some("skipped"),
+                ("Send" | "Keys" | "Resize", _) => Some("quiet"),
+                _ => None,
+            };
             let reply = serde_json::json!({
                 "version": 1, "action": variant.to_lowercase(), "host": "user@example",
                 "session": "debug", "id": owner_id, "delivery": "acknowledged",
                 "timestamp_ms": 0, "truncated": false,
-                "screen": if variant == "Read" { Some("legacy full screen") } else { None }
+                "screen": if variant == "Read" { Some("full screen") } else { None },
+                "screen_mode": if variant == "Read" { Some("full") } else { None },
+                "wait_status": wait_status
             });
             writeln!(stream, "{reply}").unwrap();
         }
@@ -369,8 +395,7 @@ fn session_only_commands_automatically_pin_owner_identity() {
         if args[0] == "read" {
             let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(reply["screen_mode"], "full");
-            assert_eq!(reply["screen"], "legacy full screen");
-            assert!(reply["row_wrapped"].is_null());
+            assert_eq!(reply["screen"], "full screen");
         }
         if matches!(args[0], "send" | "keys" | "resize") {
             let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -379,12 +404,13 @@ fn session_only_commands_automatically_pin_owner_identity() {
                 if args.contains(&"--async") {
                     "skipped"
                 } else {
-                    "unsupported"
+                    "quiet"
                 }
             );
         }
     }
     owner.join().unwrap();
+    drop(lifetime);
     std::fs::remove_dir_all(state).unwrap();
 }
 
@@ -402,8 +428,10 @@ fn open_rejects_a_name_on_another_host_before_starting_ssh() {
         listener.local_addr().unwrap().port(),
         &id,
     );
+    let lifetime = hold_owner(&original);
     let before = std::fs::read(&original).unwrap();
     let output = invoke_in_state(&["open", "debug", "two"], None, Some(&state));
+    drop(lifetime);
     assert_eq!(output.status.code(), Some(5), "{:?}", output.stdout);
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["error"]["code"], "conflict");
@@ -463,7 +491,6 @@ fn stopped_owner_records_are_removed_automatically() {
 
 #[test]
 fn lifetime_lock_distinguishes_live_owner_from_reused_port_after_reboot() {
-    use fs2::FileExt;
     let state = std::env::temp_dir().join(format!("shell-cli-reboot-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&state).unwrap();
     // A different process may listen on the old port after a reboot.
@@ -476,18 +503,8 @@ fn lifetime_lock_distinguishes_live_owner_from_reused_port_after_reboot() {
         listener.local_addr().unwrap().port(),
         &id,
     );
-    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    record["owner_lock"] = true.into();
-    let bytes = serde_json::to_vec(&record).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    let owner = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("owner"))
-        .unwrap();
-    owner.try_lock_exclusive().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let owner = hold_owner(&path);
     let output = invoke_in_state(&["open", "debug", "two"], None, Some(&state));
     assert_eq!(
         output.status.code(),
@@ -683,10 +700,6 @@ fn session_names_require_unambiguous_host() {
     assert!(!first.exists());
     let missing = invoke_in_state(&["status", "missing"], None, Some(&state));
     assert_eq!(missing.status.code(), Some(4), "{:?}", missing.stdout);
-    // Both syntaxes of keys could identify real metadata: refuse to guess.
-    metadata(&state, "debug", "Enter", port, &id);
-    let ambiguous = invoke_in_state(&["keys", "debug", "Enter", "Ctrl-C"], None, Some(&state));
-    validation(ambiguous);
     std::fs::remove_dir_all(state).unwrap();
 }
 
@@ -696,15 +709,17 @@ fn list_without_host_includes_hosts_and_preserves_filtering() {
     let state = std::env::temp_dir().join(format!("shell-cli-list-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&state).unwrap();
     let mut owners = Vec::new();
+    let mut lifetimes = Vec::new();
     for (host, name, requests) in [("one", "alpha", 3), ("two", "beta", 1)] {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        metadata(
+        let path = metadata(
             &state,
             host,
             name,
             listener.local_addr().unwrap().port(),
             &uuid::Uuid::new_v4().to_string(),
         );
+        lifetimes.push(hold_owner(&path));
         owners.push(std::thread::spawn(move || {
             for _ in 0..requests {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -712,7 +727,7 @@ fn list_without_host_includes_hosts_and_preserves_filtering() {
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(request["action"]["Status"]["host"], host);
-                // Legacy owner reply intentionally omits newer optional fields.
+                // A minimal status reply; optional fields are omitted.
                 let reply = serde_json::json!({"version": 1, "action": "status", "host": host, "session": name, "delivery": "acknowledged", "timestamp_ms": 0, "truncated": false});
                 writeln!(stream, "{reply}").unwrap();
             }
@@ -735,5 +750,6 @@ fn list_without_host_includes_hosts_and_preserves_filtering() {
     for owner in owners {
         owner.join().unwrap();
     }
+    drop(lifetimes);
     std::fs::remove_dir_all(state).unwrap();
 }

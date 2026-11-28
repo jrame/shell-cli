@@ -27,5 +27,5 @@ try {
         Write-Output 'PASS: accepted socket waits for request bytes'
     } finally { $client.Dispose() }
 } finally {
-    $null = & $CliPath close $SshHost $session
+    $null = & $CliPath close $session --host $SshHost
 }

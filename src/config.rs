@@ -1,5 +1,6 @@
 //! Strict connection profiles and shared OpenSSH argument construction.
-use super::{context, fault, valid_host, valid_name, Action, ConfigAction, Fault};
+use crate::cli::{context, valid_host, valid_name, Action, ConfigAction};
+use crate::reply::{fault, ErrorCode, Fault};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -55,7 +56,7 @@ struct Config {
 }
 
 fn invalid(message: impl Into<String>) -> Fault {
-    fault("validation", message, 2)
+    fault(ErrorCode::Validation, message)
 }
 
 fn default_path() -> Option<PathBuf> {
