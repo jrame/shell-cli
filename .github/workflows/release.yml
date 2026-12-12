@@ -1,4 +1,4 @@
-name: Windows release
+name: Release
 
 on:
   release:
@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: windows-release-${{ github.event.release.tag_name || inputs.tag }}
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -62,4 +62,54 @@ jobs:
           gh release upload "$env:RELEASE_TAG" `
             target/x86_64-pc-windows-msvc/release/shell.exe `
             target/x86_64-pc-windows-msvc/release/shell.exe.sha256 `
+            --clobber
+
+  linux:
+    name: Build and upload shell-linux-x86_64 (Linux x64, static musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_REPO: ${{ github.repository }}
+      CARGO_TERM_COLOR: always
+      TARGET: x86_64-unknown-linux-musl
+
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --target "$TARGET"
+
+      - name: Test
+        run: cargo +stable test --locked --release --target "$TARGET"
+
+      - name: Build executable
+        run: cargo +stable build --locked --release --target "$TARGET" --bin shell
+
+      - name: Check executable and generate checksum
+        run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/shell" dist/shell-linux-x86_64
+          cd dist
+          ./shell-linux-x86_64 --version
+          if ! file shell-linux-x86_64 | grep -Eq 'static(-pie)? linked'; then
+            echo "shell-linux-x86_64 is not statically linked" >&2
+            exit 1
+          fi
+          sha256sum shell-linux-x86_64 > shell-linux-x86_64.sha256
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            dist/shell-linux-x86_64 \
+            dist/shell-linux-x86_64.sha256 \
             --clobber

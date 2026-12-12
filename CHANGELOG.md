@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Linux x64 release asset (`shell-linux-x86_64`, statically linked with musl,
+  usable under WSL) and its SHA-256 checksum, built by the release workflow
+  alongside `shell.exe`. The workflow is renamed from "Windows release" to
+  "Release".
+
 ## [0.2.0] - 2026-11-28
 
 ### Removed

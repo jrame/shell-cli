@@ -35,11 +35,18 @@ cargo install --path .
 shell --version
 ```
 
-Windows x64 builds (`shell.exe` and `shell.exe.sha256`) are attached to GitHub
-releases by the [release workflow](.github/workflows/release.yml), which tests
-and builds the tag when a release (or pre-release) is published. Commit and
-push the workflow before creating the tag. To rebuild an existing release, use
-**Actions → Windows release → Run workflow** with its tag (for example
+Prebuilt binaries are attached to GitHub releases by the
+[release workflow](.github/workflows/release.yml), which tests and builds the
+tag when a release (or pre-release) is published:
+
+- Windows x64: `shell.exe` and `shell.exe.sha256`.
+- Linux x64 (including WSL): `shell-linux-x86_64` and
+  `shell-linux-x86_64.sha256`, a statically linked (musl) executable with no
+  glibc requirement. Rename it to `shell` and make it executable
+  (`chmod +x`).
+
+Commit and push the workflow before creating the tag. To rebuild an existing
+release, use **Actions → Release → Run workflow** with its tag (for example
 `v0.1.0`); a rerun replaces assets with the same names.
 
 ### Requirements
