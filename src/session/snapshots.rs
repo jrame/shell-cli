@@ -342,8 +342,7 @@ impl ReadBaseline {
         }
         let mut text = String::new();
         let mut wrapped = Vec::with_capacity(end - start + 1);
-        for row in start..=end {
-            let line = &next.rows[row];
+        for (row, line) in (start..).zip(&next.rows[start..=end]) {
             let begin = if row == start { col } else { 0 };
             let stop = if row == end {
                 end_col
