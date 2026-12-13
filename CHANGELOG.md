@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
 ### Fixed
 
 - Pin the session generation at name resolution, publish records atomically, isolate corrupt records, enforce a single transfer deadline, and restrict Windows session ACLs to the current account.
