@@ -1,4 +1,14 @@
 use super::*;
+use super::{ipc::*, snapshots::*, storage::*};
+use crate::reply::{apply_fault, ActionKind};
+use std::time::SystemTime;
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    path::Path,
+    thread,
+};
 
 fn test_transfer() -> TransferConnection {
     TransferConnection {
@@ -120,17 +130,34 @@ fn sync_transport_allows_owner_to_return_wait_timeout_and_screen() {
     assert_eq!(reply.error.unwrap().code, ErrorCode::Timeout);
 }
 
-fn delta_after(parser: &mut vt100::Parser, bytes: &[u8]) -> Option<(String, Vec<bool>)> {
-    let baseline = ReadBaseline::capture(parser.screen());
-    let mut audit = AppendAudit::default();
-    audit.process(bytes);
+fn test_screen(height: u16, width: u16) -> TerminalScreen {
+    let (sender, _) = mpsc::sync_channel(4);
+    TerminalScreen::new(height, width, TerminalReplies(sender))
+}
+
+fn read_test_screen(
+    cache: &mut ReadCache,
+    parser: &mut TerminalScreen,
+    since: Option<u64>,
+    tail: Option<u16>,
+) -> Reply {
+    let mut reply = Reply::new(ActionKind::Read, "lab", Some("debug"));
+    cache.render(parser, ScreenMode::Delta, 0, since, tail, &mut reply);
+    reply
+}
+
+fn delta_after(parser: &mut TerminalScreen, bytes: &[u8]) -> Option<(String, Vec<bool>)> {
+    let mut cache = ReadCache::default();
+    read_test_screen(&mut cache, parser, None, None);
     parser.process(bytes);
-    baseline.delta(&ReadBaseline::capture(parser.screen()), audit.safe())
+    let reply = read_test_screen(&mut cache, parser, None, None);
+    (reply.screen_mode == Some(ScreenMode::Delta))
+        .then(|| (reply.screen.unwrap(), reply.row_wrapped.unwrap()))
 }
 
 #[test]
 fn delta_returns_only_appended_cells_and_sgr_does_not_force_full() {
-    let mut parser = vt100::Parser::new(5, 20, HISTORY);
+    let mut parser = test_screen(5, 20);
     parser.process(b"prompt$ ");
     let (text, wrapped) = delta_after(&mut parser, b"\x1b[32mhello\x1b[0m").unwrap();
     assert_eq!(text, "hello");
@@ -192,7 +219,7 @@ fn live_shell_commands_return_deltas() {
 
 #[test]
 fn delta_reports_physical_wrapping_separately_from_line_breaks() {
-    let mut parser = vt100::Parser::new(5, 8, HISTORY);
+    let mut parser = test_screen(5, 8);
     parser.process(b"123");
     let (text, wrapped) = delta_after(&mut parser, b"456789abc").unwrap();
     assert_eq!(text, "45678\n9abc");
@@ -204,7 +231,7 @@ fn delta_reports_physical_wrapping_separately_from_line_breaks() {
 
 #[test]
 fn delta_accepts_bash_prompt_controls_and_conpty_line_redraws() {
-    let mut parser = vt100::Parser::new(6, 80, HISTORY);
+    let mut parser = test_screen(6, 80);
     parser.process(b"old output\r\nprompt$ ");
     let bytes = b"\x1b[?25l\x1b[?2004lcd /tmp\r\n\x1b[?2004h\x1b[32mtmp$ \x1b[m\x1b]0;host: /tmp\x07\x1b[?25h";
     let (text, _) = delta_after(&mut parser, bytes).unwrap();
@@ -238,7 +265,7 @@ fn delta_rejects_destructive_redraws_and_text_after_final_cursor() {
         b"new text\rprompt$ ",
         b"\x1b[2J\x1b[Hprompt$ command\r\nprompt$ ",
     ] {
-        let mut parser = vt100::Parser::new(5, 40, HISTORY);
+        let mut parser = test_screen(5, 40);
         parser.process(b"prompt$ ");
         assert!(delta_after(&mut parser, bytes).is_none(), "{bytes:?}");
     }
@@ -277,7 +304,7 @@ fn append_audit_allows_only_complete_known_prompt_controls() {
 
 #[test]
 fn delta_keeps_repeated_scrolled_lines_without_suffix_guessing() {
-    let mut parser = vt100::Parser::new(3, 8, HISTORY);
+    let mut parser = test_screen(3, 8);
     parser.process(b"same\r\nsame\r\nsame\r\n");
     let (text, wrapped) = delta_after(&mut parser, b"same\r\nsame\r\n").unwrap();
     assert_eq!(text, "same    \nsame    \n");
@@ -286,21 +313,146 @@ fn delta_keeps_repeated_scrolled_lines_without_suffix_guessing() {
 
 #[test]
 fn delta_falls_back_for_rewrites_editor_output_resize_and_history_overflow() {
-    let mut parser = vt100::Parser::new(3, 8, HISTORY);
+    let mut parser = test_screen(3, 8);
     parser.process(b"hello");
     assert!(delta_after(&mut parser, b"\rHELLO").is_none());
     assert!(delta_after(&mut parser, b"\x1b[?1049h\x1b[Heditor").is_none());
     parser.process(b"\x1b[?1049l");
-    let baseline = ReadBaseline::capture(parser.screen());
+    let mut cache = ReadCache::default();
+    read_test_screen(&mut cache, &mut parser, None, None);
     parser.screen_mut().set_size(4, 12);
-    assert!(baseline
-        .delta(&ReadBaseline::capture(parser.screen()), true)
-        .is_none());
+    assert_eq!(
+        read_test_screen(&mut cache, &mut parser, None, None).screen_mode,
+        Some(ScreenMode::Full)
+    );
     let repeated = b"same\r\n".repeat(HISTORY + 10);
     parser.process(&repeated);
-    // Identical visible contents after overflowing history must never be
-    // mistaken for no output, even when every line is the same.
-    assert!(delta_after(&mut parser, b"same\r\n").is_none());
+    // At saturation the viewport is identical after a single line scroll,
+    // but that line must still be reported. A lost anchor needs a full read.
+    assert_eq!(
+        delta_after(&mut parser, b"same\r\n").unwrap().0,
+        "same        \n"
+    );
+    assert_eq!(delta_after(&mut parser, b"").unwrap().0, "");
+    assert!(delta_after(&mut parser, &repeated).is_none());
+}
+
+#[test]
+fn revision_reads_are_independent_and_resync_after_expiry_or_repaint() {
+    let mut parser = test_screen(5, 80);
+    let mut cache = ReadCache::default();
+    parser.process("é雪$ ".as_bytes());
+    let start = read_test_screen(&mut cache, &mut parser, Some(0), None);
+    assert_eq!(start.screen_mode, Some(ScreenMode::Full));
+    let token = start.screen_revision;
+    assert!(token.is_some_and(|r| r > 0));
+    let shared = read_test_screen(&mut cache, &mut parser, None, None);
+    assert_eq!(shared.screen_mode, Some(ScreenMode::Full));
+    assert_eq!(token, shared.screen_revision);
+    parser.process("好".as_bytes());
+    let reader = read_test_screen(&mut cache, &mut parser, token, None);
+    assert_eq!(reader.screen.as_deref(), Some("好"));
+    assert_eq!(reader.screen_mode, Some(ScreenMode::Delta));
+    parser.process(b"!");
+    let shared = read_test_screen(&mut cache, &mut parser, None, None);
+    assert_eq!(shared.screen.as_deref(), Some("好!"));
+    let other = read_test_screen(&mut cache, &mut parser, reader.screen_revision, None);
+    assert_eq!(other.screen.as_deref(), Some("!"));
+    let idle = read_test_screen(&mut cache, &mut parser, other.screen_revision, None);
+    assert_eq!(idle.screen.as_deref(), Some(""));
+    assert_eq!(idle.row_wrapped, Some(vec![]));
+    assert_eq!(idle.screen_revision, other.screen_revision);
+    for _ in 0..8 {
+        parser.process(b"x");
+        read_test_screen(&mut cache, &mut parser, Some(0), None);
+    }
+    let old = read_test_screen(&mut cache, &mut parser, token, None);
+    assert_eq!(old.screen_mode, Some(ScreenMode::Full));
+    let shared = read_test_screen(&mut cache, &mut parser, None, None);
+    assert_eq!(shared.screen.as_deref(), Some("xxxxxxxx"));
+    parser.process(b"\x1b[2J\x1b[Hnew");
+    let repaint = read_test_screen(&mut cache, &mut parser, shared.screen_revision, None);
+    assert_eq!(repaint.screen_mode, Some(ScreenMode::Full));
+    assert_eq!(
+        read_test_screen(&mut cache, &mut parser, None, None).screen_mode,
+        Some(ScreenMode::Full)
+    );
+}
+
+#[test]
+fn tail_includes_scrollback_preserves_wraps_and_leaves_shared_baseline() {
+    let mut parser = test_screen(3, 5);
+    let mut cache = ReadCache::default();
+    parser.process(b"old\r\nabcdefg\r\nhi\r\n");
+    read_test_screen(&mut cache, &mut parser, None, None);
+    parser.process(b"ok");
+    let tail = read_test_screen(&mut cache, &mut parser, None, Some(4));
+    assert_eq!(tail.screen_mode, Some(ScreenMode::Full));
+    assert_eq!(tail.screen.as_deref(), Some("abcde\nfg   \nhi   \nok   "));
+    assert_eq!(tail.row_wrapped, Some(vec![true, false, false, false]));
+    assert!(tail.truncated);
+    assert_eq!(parser.screen().scrollback(), 0);
+    assert_eq!(
+        read_test_screen(&mut cache, &mut parser, None, None)
+            .screen
+            .as_deref(),
+        Some("ok")
+    );
+    let all = read_test_screen(&mut cache, &mut parser, None, Some(2000));
+    assert!(!all.truncated);
+    assert_eq!(all.screen.unwrap().lines().count(), 5);
+    let mut with_history = Reply::new(ActionKind::Read, "lab", Some("debug"));
+    cache.render(
+        &mut parser,
+        ScreenMode::Delta,
+        2,
+        None,
+        None,
+        &mut with_history,
+    );
+    assert_eq!(with_history.history.as_deref(), Some("old  \nabcde"));
+    assert!(!with_history.truncated);
+    assert_eq!(parser.screen().scrollback(), 0);
+
+    let mut parser = test_screen(8, 8);
+    let mut cache = ReadCache::default();
+    parser.process(b"one\r\ntwo\r\nthree");
+    let tail = read_test_screen(&mut cache, &mut parser, None, Some(2));
+    assert_eq!(tail.screen.as_deref(), Some("two     \nthree   "));
+    parser.process(b"\r\n");
+    let tail = read_test_screen(&mut cache, &mut parser, None, Some(2));
+    assert_eq!(tail.screen.as_deref(), Some("three   \n        "));
+}
+
+#[test]
+fn history_byte_budget_keeps_whole_recent_rows_across_pages() {
+    let mut parser = test_screen(2, 4);
+    parser.process("a\r\nb\r\nc\r\nd\r\né\r\nf\r\ng".as_bytes());
+    let (text, wraps, clipped) = bounded_history(parser.parser.screen_mut(), HISTORY, 15);
+    assert_eq!(text, "c   \nd   \né   ");
+    assert_eq!(wraps, vec![false; 3]);
+    assert!(clipped);
+    assert_eq!(parser.screen().scrollback(), 0);
+    let (text, _, clipped) = bounded_history(parser.parser.screen_mut(), HISTORY, 14);
+    assert_eq!(text, "d   \né   ");
+    assert!(clipped);
+    assert_eq!(parser.screen().scrollback(), 0);
+}
+
+#[test]
+fn saturated_history_handles_multiple_reads_and_hidden_rewrites() {
+    let mut parser = test_screen(4, 8);
+    let mut cache = ReadCache::default();
+    parser.process(&b"same\r\n".repeat(HISTORY + 6));
+    let first = read_test_screen(&mut cache, &mut parser, None, None);
+    parser.process(b"same\r");
+    parser.process(b"\nsame\r\n");
+    let next = read_test_screen(&mut cache, &mut parser, first.screen_revision, None);
+    assert_eq!(next.screen.as_deref(), Some("same    \nsame    \n"));
+    parser.process(b"\x1b[1;1Hdiff\x1b[4;1Hsame\r\n");
+    let changed = read_test_screen(&mut cache, &mut parser, next.screen_revision, None);
+    assert_eq!(changed.screen_mode, Some(ScreenMode::Full));
+    assert_eq!(parser.screen().scrollback(), 0);
 }
 
 #[test]
@@ -577,4 +729,43 @@ fn cursor_reports_unblock_console_startup() {
     parser.process(b"n\x1b[5n");
     assert_eq!(rx.recv().unwrap().0, b"\x1b[3;7R");
     assert_eq!(rx.recv().unwrap().0, b"\x1b[0n");
+}
+
+#[test]
+fn owner_status_obeys_residual_transfer_budget() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let entry = Entry {
+        host: "lab".into(),
+        session: "debug".into(),
+        id: Uuid::new_v4().to_string(),
+        token: "test".into(),
+        port: listener.local_addr().unwrap().port(),
+        transfer: test_transfer(),
+    };
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _: Request = read_frame(&stream).unwrap();
+        for _ in 0..30 {
+            if stream.write_all(b" ").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let started = Instant::now();
+    let fault = request_until(
+        &entry,
+        Action::Status {
+            host: "lab".into(),
+            session: "debug".into(),
+        },
+        5,
+        Some(started + Duration::from_millis(150)),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(fault.code, ErrorCode::Timeout);
+    assert!(!fault.unknown);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    worker.join().unwrap();
 }

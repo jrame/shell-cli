@@ -1,11 +1,19 @@
 //! Local session records, directory protection, locks and stale-owner cleanup.
-use super::*;
-use std::sync::Mutex;
+use super::{fault, local, ErrorCode, Fault};
+use fs2::FileExt;
+use std::fs::{self, File, OpenOptions};
+#[cfg(windows)]
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+mod records;
+pub(super) use records::{
+    cleanup_records, clear_corrupt_record, load, publish_entry, scan_entries,
+};
 
-/// Directories already protected by this process, as (configured, canonical).
-/// The ACL change spawns `icacls.exe` on Windows, so it runs once per process
-/// for each directory instead of on every call.
-static PROTECTED: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+#[cfg(windows)]
+mod windows;
 
 pub(super) fn state_dir() -> Result<PathBuf, Fault> {
     let dir = if let Some(p) = std::env::var_os("SHELL_CLI_STATE_DIR") {
@@ -23,83 +31,44 @@ pub(super) fn state_dir() -> Result<PathBuf, Fault> {
     protected_dir(dir)
 }
 
-/// Create `dir` if needed, reject symbolic links and restrict its permissions
-/// once per process, returning its canonical path.
+/// Check the actual directory on every access. Another process can replace it
+/// between calls, even if the configured path stays the same.
 fn protected_dir(dir: PathBuf) -> Result<PathBuf, Fault> {
-    let existed = fs::symlink_metadata(&dir).is_ok();
-    fs::create_dir_all(&dir).map_err(|e| {
-        local(format!("cannot create session directory '{}': {e}; choose a writable directory with SHELL_CLI_STATE_DIR", dir.display()))
-    })?;
-    if fs::symlink_metadata(&dir)
-        .map_err(local)?
-        .file_type()
-        .is_symlink()
-    {
-        return Err(local("session directory must not be a symbolic link"));
-    }
-    let mut protected = PROTECTED.lock().unwrap_or_else(|e| e.into_inner());
-    // A directory recreated after deletion has default permissions again.
-    if !existed {
-        protected.retain(|(configured, _)| configured != &dir);
-    }
-    if let Some((_, canonical)) = protected.iter().find(|(configured, _)| configured == &dir) {
-        return Ok(canonical.clone());
-    }
-    protect(&dir)?;
-    let canonical = fs::canonicalize(&dir).map_err(local)?;
-    protected.push((dir, canonical.clone()));
-    Ok(canonical)
-}
-
-/// Restrict the session directory to the current account.
-fn protect(dir: &Path) -> Result<(), Fault> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(local)?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    #[cfg(windows)]
+    builder.create(&dir).map_err(|e| {
+        local(format!("cannot create session directory '{}': {e}; choose a writable directory with SHELL_CLI_STATE_DIR", dir.display()))
+    })?;
+    let metadata = fs::symlink_metadata(&dir).map_err(local)?;
+    if metadata.is_symlink() || !metadata.is_dir() {
+        return Err(local("session directory must not be a symbolic link"));
+    }
+    #[cfg(unix)]
     {
-        // Protect endpoint credentials even when a custom directory is used.
-        use std::os::windows::process::CommandExt;
-        let account = format!(
-            "{}\\{}",
-            std::env::var("USERDOMAIN").map_err(local)?,
-            std::env::var("USERNAME").map_err(local)?
-        );
-        let output = Command::new("icacls.exe")
-            .arg(dir)
-            .args([
-                "/inheritance:r",
-                "/grant:r",
-                &format!("{account}:(OI)(CI)F"),
-            ])
-            .creation_flags(0x08000000)
-            .output()
-            .map_err(|e| {
-                directory_protection_error(dir, &account, &format!("cannot start icacls.exe: {e}"))
-            })?;
-        if !output.status.success() {
-            return Err(directory_protection_error(
-                dir,
-                &account,
-                &format!(
-                    "icacls.exe exited with {}; stderr: {}; stdout: {}",
-                    output.status,
-                    lines(&output.stderr),
-                    lines(&output.stdout)
-                ),
-            ));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(local("session directory belongs to another account"));
+        }
+        if metadata.mode() & 0o7777 != 0o700 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(local)?;
         }
     }
-    Ok(())
+    #[cfg(windows)]
+    windows::protect(&dir).map_err(|e| directory_protection_error(&dir, &e))?;
+    fs::canonicalize(&dir).map_err(local)
 }
 
 #[cfg(windows)]
-fn directory_protection_error(dir: &Path, account: &str, detail: &str) -> Fault {
+fn directory_protection_error(dir: &Path, detail: &io::Error) -> Fault {
     local(format!(
-        "cannot protect session directory '{}' for account '{}': {}. shell-cli must restrict this directory's Windows permissions to protect session credentials. A sandbox or restricted process may block this ACL change even when the directory is writable. Retry outside the sandbox under the same Windows account, or set SHELL_CLI_STATE_DIR to a dedicated directory where that account can change permissions",
-        dir.display(), account, detail
+        "cannot protect session directory '{}': {detail}. The Windows ACL must restrict access to the current account. A sandbox may block ACL changes even when the directory is writable. Retry outside the sandbox under the same Windows account, or set SHELL_CLI_STATE_DIR to a dedicated directory where that account can change permissions",
+        dir.display()
     ))
 }
 
@@ -234,20 +203,6 @@ pub(super) fn hold_owner_lock(path: &Path) -> Result<File, Fault> {
     }
 }
 
-pub(super) fn load(path: &Path) -> Result<Entry, Fault> {
-    let file = File::open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            fault(
-                ErrorCode::SessionNotFound,
-                "session does not exist on this client",
-            )
-        } else {
-            local(e)
-        }
-    })?;
-    serde_json::from_reader(file.take(1_048_576)).map_err(local)
-}
-
 // The owner holds this OS lock for its whole lifetime. Unlike metadata, the
 // lock cannot survive a crash or a reboot, independently of port reuse.
 pub(super) fn owner_stopped(path: &Path) -> Result<bool, Fault> {
@@ -289,15 +244,14 @@ pub(super) fn remove_orphans(dir: &Path) {
             if !record.exists() {
                 remove_unheld(&path, &record);
             }
-        } else if [".startup", ".ready", ".writing"]
-            .iter()
-            .any(|suffix| rest.ends_with(suffix))
-            && file
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age >= STALE_STARTUP)
+        } else if rest.split_once('.').is_some_and(|(id, ext)| {
+            matches!(ext, "startup" | "ready" | "writing") && uuid::Uuid::parse_str(id).is_ok()
+        }) && file
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= STALE_STARTUP)
         {
             let _ = fs::remove_file(&path);
         }
@@ -342,6 +296,7 @@ pub(super) fn remove_stopped_record(path: &Path, id: &str) -> Result<(), Fault> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn entry_path_is_stable() {
@@ -355,23 +310,23 @@ mod tests {
     }
 
     #[test]
-    fn directory_protection_is_cached_until_the_directory_is_recreated() {
+    fn directory_protection_survives_external_recreation() {
         let dir = std::env::temp_dir().join(format!("shell-cli-state-{}", Uuid::new_v4()));
-        let cached = |dir: &Path| {
-            PROTECTED
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(configured, _)| configured == dir)
-                .count()
-        };
         let canonical = protected_dir(dir.clone()).unwrap();
         assert_eq!(protected_dir(dir.clone()).unwrap(), canonical);
-        assert_eq!(cached(&dir), 1);
         fs::remove_dir(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         assert_eq!(protected_dir(dir.clone()).unwrap(), canonical);
-        assert!(dir.is_dir());
-        assert_eq!(cached(&dir), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
         fs::remove_dir(&dir).unwrap();
     }
 
@@ -380,13 +335,10 @@ mod tests {
     fn acl_failure_explains_the_path_operation_and_sandbox_remedy() {
         let error = directory_protection_error(
             Path::new(r"C:\state with spaces\sessions"),
-            r"DOMAIN\user",
-            "icacls.exe exited with 5; stderr: Accès refusé",
+            &io::Error::other("Accès refusé"),
         );
         for expected in [
             r"C:\state with spaces\sessions",
-            r"DOMAIN\user",
-            "icacls.exe",
             "Accès refusé",
             "ACL",
             "outside the sandbox",

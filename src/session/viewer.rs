@@ -1,5 +1,21 @@
 //! Independent visible display process and Windows console rendering.
-use super::*;
+#[cfg(windows)]
+use super::{
+    ipc::request,
+    storage::{entry_path, load, state_dir},
+    validate, Action,
+};
+use super::{local, Fault};
+#[cfg(windows)]
+use crate::background;
+use crate::cli::{context, Cli};
+#[cfg(windows)]
+use std::{
+    io::{Read, Write},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 /// Launch an independent display process; it never owns the SSH child.
 pub(crate) fn show(cli: &Cli, id: &str) -> Result<(), Fault> {

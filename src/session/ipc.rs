@@ -1,10 +1,22 @@
 //! Bounded JSON framing, the owner's connection threads and authenticated
 //! loopback owner requests.
-use super::*;
+use super::{
+    fault, io_fault, local, screen_wait_mode, storage::stopped_owner, Action, Entry, ErrorCode,
+    Fault, Reply, Request, MAX_FRAME,
+};
+use crate::cli::expected_id;
+use serde::Serialize;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Read and write timeout of one owner connection.
 pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -172,15 +184,75 @@ pub(super) fn read_frame<T: serde::de::DeserializeOwned>(reader: impl Read) -> R
 }
 
 pub(super) fn request(entry: &Entry, action: Action, timeout: u64) -> Result<Reply, Fault> {
+    request_until(entry, action, timeout, None)
+}
+
+pub(super) fn deadline_error() -> Fault {
+    fault(
+        ErrorCode::Timeout,
+        "transfer deadline exceeded before SFTP started",
+    )
+}
+pub(super) fn remaining(deadline: Instant) -> Result<Duration, Fault> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|t| !t.is_zero())
+        .ok_or_else(deadline_error)
+}
+
+/// Apply the same deadline to each blocking operation, including partial reads.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+impl DeadlineStream {
+    fn budget(&self) -> std::io::Result<Option<Duration>> {
+        self.deadline
+            .map(remaining)
+            .transpose()
+            .map_err(|_| std::io::ErrorKind::TimedOut.into())
+    }
+}
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(t) = self.budget()? {
+            self.stream.set_read_timeout(Some(t))?;
+        }
+        self.stream.read(buf)
+    }
+}
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(t) = self.budget()? {
+            self.stream.set_write_timeout(Some(t))?;
+        }
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+pub(super) fn request_until(
+    entry: &Entry,
+    action: Action,
+    timeout: u64,
+    deadline: Option<Instant>,
+) -> Result<Reply, Fault> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, entry.port));
-    let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_secs(timeout)).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::ConnectionRefused {
-                stopped_owner()
-            } else {
-                local(e)
-            }
-        })?;
+    let stream = TcpStream::connect_timeout(
+        &addr,
+        deadline
+            .map(remaining)
+            .transpose()?
+            .unwrap_or(Duration::from_secs(timeout)),
+    )
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::ConnectionRefused {
+            stopped_owner()
+        } else {
+            io_fault(e)
+        }
+    })?;
     // The owner needs its entire wait budget, plus time to serialize and return
     // the final screen. A transport deadline at the same instant loses that reply.
     let wait_mode = screen_wait_mode(&action);
@@ -200,6 +272,7 @@ pub(super) fn request(entry: &Entry, action: Action, timeout: u64) -> Result<Rep
         action,
         Action::Send { .. } | Action::Keys { .. } | Action::Resize { .. } | Action::Close { .. }
     ) || expected_id(&action).is_some();
+    let mut stream = DeadlineStream { stream, deadline };
     let result = (|| {
         write_frame(
             &mut stream,

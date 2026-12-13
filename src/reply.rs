@@ -41,6 +41,10 @@ wire_enum! {
         View => "view",
         Doctor => "doctor",
         Exec => "exec",
+        Run => "run",
+        Wait => "wait",
+        Cleanup => "cleanup",
+        Attach => "attach",
         Open => "open",
         List => "list",
         Status => "status",
@@ -68,6 +72,9 @@ wire_enum! {
     /// How a screen wait ended.
     WaitStatus {
         Quiet => "quiet",
+        Completed => "completed",
+        Matched => "matched",
+        Changed => "changed",
         Timeout => "timeout",
         Closed => "closed",
         Skipped => "skipped",
@@ -139,7 +146,11 @@ pub(crate) struct Reply {
     pub(crate) exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completed: Option<bool>,
-    /// Viewer replies only: identifies the owner's current screen state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) duration_ms: Option<u64>,
+    /// Identifies the current screen state for viewers and independent readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) screen_revision: Option<u64>,
 }
@@ -196,6 +207,8 @@ impl Reply {
             stderr: None,
             exit_code: None,
             completed: None,
+            output: None,
+            duration_ms: None,
             screen_revision: None,
         }
     }

@@ -1,8 +1,15 @@
 //! One-shot SSH commands: pipe output and process exit, independent of terminal sessions.
-use super::*;
+use crate::{
+    cli::Cli,
+    config,
+    reply::{fault, Delivery, ErrorCode, Fault, Reply},
+    ssh,
+};
 use ssh::{capture, lines, Remote};
 use std::path::Path;
 use std::process::Stdio;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// A finished or abandoned noninteractive SSH run.
 struct Run {
@@ -140,7 +147,9 @@ pub(super) fn doctor(cli: &Cli, host: &str, reply: &mut Reply) -> Result<(), Fau
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reply::ActionKind;
     use clap::Parser;
+    use uuid::Uuid;
 
     #[test]
     fn transport_mock_and_ambiguous_timeout() {

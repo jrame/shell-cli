@@ -1,7 +1,14 @@
 //! PTY startup, input delivery, output parsing and screen capture.
-use super::*;
+use super::{
+    fault, local, quote, ssh, Cursor, ErrorCode, Fault, Input, ReadCache, Reply, RunCapture,
+    ScreenMode, Size, Startup, TerminalScreen,
+};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use std::sync::{Arc, Mutex};
+use std::io::{Read, Write};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 pub(super) struct TerminalReplies(pub(super) mpsc::SyncSender<Input>);
 impl vt100::Callbacks for TerminalReplies {
@@ -31,7 +38,8 @@ pub(super) struct Terminal {
     pub(super) child: Box<dyn Child + Send + Sync>,
     pub(super) master: Box<dyn MasterPty + Send>,
     pub(super) parser: Arc<Mutex<TerminalScreen>>,
-    read_baseline: Option<ReadBaseline>,
+    reads: ReadCache,
+    pub(super) run: Arc<Mutex<Option<RunCapture>>>,
     input: mpsc::SyncSender<Input>,
     pub(super) dead_since: Option<Instant>,
 }
@@ -83,17 +91,13 @@ impl Terminal {
                 let _ = ack.send(result);
             }
         });
-        let parser = Arc::new(Mutex::new(TerminalScreen {
-            parser: vt100::Parser::new_with_callbacks(
-                config.height,
-                config.width,
-                HISTORY,
-                TerminalReplies(input.clone()),
-            ),
-            audit: AppendAudit::default(),
-            activity: OutputActivity::default(),
-            changes: 0,
-        }));
+        let parser = Arc::new(Mutex::new(TerminalScreen::new(
+            config.height,
+            config.width,
+            TerminalReplies(input.clone()),
+        )));
+        let run = Arc::new(Mutex::new(None::<RunCapture>));
+        let capture = run.clone();
         let screen = parser.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
         thread::spawn(move || {
@@ -105,6 +109,9 @@ impl Terminal {
                     break;
                 }
                 screen.lock().unwrap().process(&buf[..n]);
+                if let Some(run) = capture.lock().unwrap().as_mut() {
+                    run.process(&buf[..n]);
+                }
                 if !ready {
                     pending.extend_from_slice(&buf[..n]);
                     if pending
@@ -130,7 +137,8 @@ impl Terminal {
             child,
             master: pair.master,
             parser,
-            read_baseline: None,
+            reads: ReadCache::default(),
+            run,
             input,
             dead_since: None,
         };
@@ -195,6 +203,22 @@ impl Terminal {
         read_mode: Option<ScreenMode>,
         reply: &mut Reply,
     ) -> Result<(), Fault> {
+        // wait and show are observers. Cache the returned revision so an
+        // explicit reader can use it without advancing the shared baseline.
+        match read_mode {
+            Some(mode) => self.read(history, mode, None, None, reply),
+            None => self.read(history, ScreenMode::Full, Some(0), None, reply),
+        }
+    }
+
+    pub(super) fn read(
+        &mut self,
+        history: u16,
+        mode: ScreenMode,
+        since: Option<u64>,
+        tail: Option<u16>,
+        reply: &mut Reply,
+    ) -> Result<(), Fault> {
         reply.pane_dead = Some(self.dead()?);
         reply.timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -219,43 +243,8 @@ impl Terminal {
         {
             reply.alternate_screen = Some(screen.alternate_screen());
         }
-        reply.screen = Some(grid(screen));
-        reply.screen_mode = Some(ScreenMode::Full);
-        reply.row_wrapped = Some((0..rows).map(|row| screen.row_wrapped(row)).collect());
-        if history > 0 {
-            let mut past = screen.clone();
-            past.set_scrollback(HISTORY);
-            let available = past.scrollback();
-            reply.truncated = available > history as usize || available == HISTORY;
-            let wanted = available.min(history as usize);
-            let mut lines = Vec::new();
-            let mut offset = wanted;
-            while offset > 0 {
-                past.set_scrollback(offset);
-                let count = offset.min(rows as usize);
-                lines.extend(grid(&past).split('\n').take(count).map(str::to_owned));
-                offset -= count;
-            }
-            reply.history = Some(lines.join("\n"));
-        }
-        if let Some(mode) = read_mode {
-            let next = ReadBaseline::capture(screen);
-            if matches!(mode, ScreenMode::Delta) && history == 0 {
-                if let Some((screen, wrapped)) = self
-                    .read_baseline
-                    .as_ref()
-                    .and_then(|baseline| baseline.delta(&next, parser.audit.safe()))
-                {
-                    reply.screen = Some(screen);
-                    reply.row_wrapped = Some(wrapped);
-                    reply.screen_mode = Some(ScreenMode::Delta);
-                }
-            }
-            self.read_baseline = Some(next);
-            // Preserve a partial escape/CR across read boundaries. The next
-            // read must fall back until its complete effect is known.
-            parser.audit.unsafe_output = parser.audit.escape != 0 || parser.audit.carriage_return;
-        }
+        self.reads
+            .render(&mut parser, mode, history, since, tail, reply);
         Ok(())
     }
 }

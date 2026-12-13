@@ -57,8 +57,16 @@ try {
         throw 'Synchronous send did not return its quiet screen snapshot'
     }
     $resized = Invoke-TestCli -CliArgs @('resize', $sessionName, '90', '28')
-    if ($resized.wait_status -notin @('quiet', 'unchanged') -or $resized.screen_mode -ne 'full' -or $resized.size.width -ne 90 -or $resized.size.height -ne 28) {
-        throw 'Resize did not return its applied size and full screen'
+    if ($Headed) {
+        # An attached display reapplies its console size during the wait; the
+        # snapshot reports the size actually in effect.
+        $current = Invoke-TestCli -CliArgs @('status', $sessionName)
+        $expected = $current.size
+    } else {
+        $expected = @{ width = 90; height = 28 }
+    }
+    if ($resized.wait_status -notin @('quiet', 'unchanged') -or $resized.screen_mode -ne 'full' -or $resized.size.width -ne $expected.width -or $resized.size.height -ne $expected.height) {
+        throw "Resize did not return its applied size and full screen: $($resized | ConvertTo-Json -Compress)"
     }
     $resizeAsync = Invoke-TestCli -CliArgs @('resize', $sessionName, '90', '28', '--async')
     if ($resizeAsync.wait_status -ne 'skipped' -or $null -ne $resizeAsync.screen -or $resizeAsync.size.width -ne 90 -or $resizeAsync.size.height -ne 28) {

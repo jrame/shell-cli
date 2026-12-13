@@ -15,6 +15,8 @@ standard `stty`; nothing is installed remotely.
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Sessions](#sessions)
+- [Command runs and waits](#command-runs-and-waits)
+- [Attach and cleanup](#attach-and-cleanup)
 - [Input and screen output](#input-and-screen-output)
 - [Output formats](#output-formats)
 - [One-shot commands: `exec`](#one-shot-commands-exec)
@@ -193,6 +195,44 @@ shell read debug --history 200
 - Command-line `--text` arguments can be visible in local process listings;
   `--stdin` keeps input out of the arguments.
 
+### Command runs and waits
+
+`run` submits a command to the current shell and waits for a unique completion marker. It preserves the session directory, environment, and shell state.
+
+```text
+shell run debug --text "cd /srv/app && cargo test"
+shell run debug --stdin --timeout 120 --format json
+```
+
+The reply includes `output`, `completed`, `exit_code`, and `duration_ms`. A timeout, disconnected shell, unsupported interactive prompt, or missing marker leaves the result unknown. Inspect the session before retrying. `run` requires an idle POSIX shell prompt and may not work inside nested tools, password prompts, or full-screen programs. `--text` can appear in process listings, so use `--stdin` for sensitive input.
+
+- CRLF line endings in the input (for example from a PowerShell pipe) are converted to LF before the shell reads them.
+- `output` is the text the terminal displayed, capped at 1 MiB: carriage returns, backspaces and line erases are applied, other terminal control sequences such as colors are removed, and trailing spaces are trimmed. Shell notices such as background job numbers appear in it.
+- On Windows the stream is re-rendered by the console host (ConPTY): tabs become spaces and lines longer than the terminal width are split. Use `exec` when exact bytes matter.
+- Interrupting the command with Ctrl-C usually cancels its completion marker too; the pending `run` then reports a timeout. Commands started in the background (`cmd &`) do not delay completion.
+
+Wait for matching text, a regular expression, or a screen revision change:
+
+```text
+shell wait debug --text "Build succeeded"
+shell wait debug --regex "tests? passed"
+shell wait debug --change --since 123456789
+```
+
+`wait` returns a screen on success or timeout. Regexes are bounded to 4 KiB and a 1 MiB compiled size limit. `--since` for a change wait uses `screen_revision` returned by `status` or `read`.
+
+- Text and regex waits check the visible screen only, and match at once if the text is already shown: clear the screen or use a unique marker. Output that scrolls past between checks can be missed; use `run` to wait for a command to finish.
+- The screen is checked after each change. An expensive regex on a large screen is checked less often (at most a fifth of the session's time), and once more at the deadline.
+
+### Attach and cleanup
+
+On Unix, `shell attach debug` opens the existing session in the current terminal. Press Ctrl-] to detach. Closing the attachment leaves the SSH session running. Windows continues to use `show` or `open --headed`.
+
+- Keys, including Ctrl-C and Ctrl-Z, go to the remote session. SIGINT, SIGTERM, SIGHUP or SIGQUIT sent to the `attach` process, or closing its terminal, also detach and restore the local terminal settings.
+- Like a viewer window, the attachment resizes the session to the local terminal (within the size limits) and does not restore the previous size when it detaches.
+
+`shell cleanup` removes stopped records and quarantines corrupt records created by shell-cli. It skips active or busy records and unrelated files. Review quarantined `*.corrupt` files before deleting them.
+
 ### Keys
 
 `keys SESSION KEY...` sends 1–32 named keys (case-insensitive). Literal
@@ -245,10 +285,9 @@ characters, such as `i` in an editor, use `send`.
   repaint, an editor screen, a resize, lost bounded history, or
   `read --history N` with N greater than zero. Always inspect `screen_mode`
   (`full` or `delta`).
-- The baseline is shared by reads, synchronous input responses and the full
-  screens returned by `resize`. Use a single reader when consuming deltas;
-  concurrent readers or input can affect another pending request's screen.
-  `status`, viewer refreshes and async acknowledgements do not consume it.
+- Ordinary reads and synchronous input responses share a baseline. Use `--since` for independent readers. `status`, viewer refreshes and async acknowledgements do not advance the shared baseline.
+- `read --since REVISION` keeps an independent baseline for parallel readers. Start with `--since 0`; each response returns `screen_revision`. Eight recent revisions are retained, after which the next read returns a full screen.
+- `read --tail N` returns the last 1–2,000 physical rows, including scrollback.
 - `read --history N` adds up to 2,000 prior rows before the current screen.
   Snapshots are not an exhaustive log: fast output can leave the bounded
   history. Use remote log files or targeted commands when complete output
@@ -517,6 +556,8 @@ shell open proxy user@lab -J user@bastion -D "127.0.0.1:1080"
 shell upload debug .\script.sh /tmp/script.sh
 shell download debug /var/log/app.log .\app.log
 shell upload debug .\config.json /srv/app/config.json --overwrite
+shell upload debug .\config.json /srv/app/config.json --atomic
+shell upload debug .\config.json /srv/app/config.json --atomic --overwrite
 shell download debug /tmp/result.bin .\result.bin --timeout 120
 shell upload debug .\assets /srv/app/assets --recursive
 shell download debug /srv/app/assets .\assets -r
@@ -580,8 +621,8 @@ shell download debug /tmp/result.bin /var/log/app.log .\results
   to the destination: an error, timeout or disconnect can leave copied files,
   created directories and a partial current file, and overwriting is not
   rolled back. Inspect the destination before retrying.
-- `--timeout` (default 15, maximum 120 seconds) bounds the whole command, not
-  each file, and terminates the transfer SSH process on expiry.
+- `--atomic` uploads each file to a private temporary sibling and publishes it after a successful transfer. With `--overwrite`, the server must support `posix-rename@openssh.com` version 1. A replacement is a new file: it keeps the destination's access permission bits (0777), but belongs to the SSH account, and other hard links keep the previous content. Without `--atomic`, `--overwrite` rewrites the existing file in place. New files are created with mode 0600 in both modes. Atomic mode protects each file, not the whole batch. A lost connection can leave a `.shell-cli-*.part` file on the remote host. Downloads always stage beside the destination and publish after the reported size and remote close succeed. A local hard-link-capable filesystem is required to publish a new file without replacing a concurrent creator.
+- `--timeout` (default 15, maximum 120 seconds) is one budget for session resolution, local discovery and SFTP; expiry terminates the transfer SSH process. Partial batches remain possible, so inspect the destination before retrying.
 
 ### Report
 
@@ -641,12 +682,9 @@ usual reply right after launching the display process.
   named by a hash of host and session name, next to `.lock` and `.owner` lock
   files.
 - **Protection.** The directory is restricted to the current user (mode
-  `0700` on Unix; on Windows, `icacls.exe` removes inherited permissions and
-  grants only the current account), once per process. Owners are controlled
-  over an authenticated loopback socket.
+  `0700` on Unix; on Windows, a native DACL grants only the current account and propagates permissions to child files), checked on every access. Owners are controlled over an authenticated loopback socket.
 - **Windows ACL failures.** An error starting `cannot protect session
-  directory` includes the directory, account, `icacls.exe` exit status and
-  output. A sandbox or restricted process can deny the ACL change even when
+  directory` includes the directory and Windows error. A sandbox or restricted process can deny the ACL change even when
   file writes are allowed. Retry outside the sandbox under the same account,
   or set `SHELL_CLI_STATE_DIR` to a dedicated directory where that account
   can change permissions. The requirement is not bypassed. `exec`, `doctor`,
@@ -685,12 +723,15 @@ Never resend SQL or commands automatically after an ambiguous failure.
 | Value | Meaning |
 | --- | --- |
 | `quiet` | Terminal output was observed, followed by the 200 ms quiet interval |
+| `completed` | `run` received its command completion marker |
+| `matched` | `wait` found the requested text or regex |
+| `changed` | `wait --change` observed a later screen revision |
 | `timeout` | The deadline arrived first (exit 6) |
 | `closed` | SSH exited during the wait |
 | `skipped` | `--async`: no wait and no snapshot |
 | `unchanged` | `resize` to the current size; no redraw expected |
 
-None of these values proves that a remote command completed successfully.
+`completed` applies only to `run`; it means the shell marker arrived and `exit_code` is available. The other wait values do not prove that a remote command completed successfully.
 
 ## Validation and testing
 

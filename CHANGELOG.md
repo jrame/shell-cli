@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Pin the session generation at name resolution, publish records atomically, isolate corrupt records, enforce a single transfer deadline, and restrict Windows session ACLs to the current account.
+- `run` returns the displayed text without terminal control sequences (Windows ConPTY output included) and converts CRLF input to LF; `wait` throttles expensive regex scans; `attach` restores the terminal on termination signals; `upload --atomic --overwrite` keeps the destination's permission bits.
+
 ### Added
 
+- `run` and `wait` commands for completion markers and screen conditions in persistent sessions, independent screen revisions and bounded tail reads, Unix `attach`, and `cleanup` for stopped or corrupt records.
+- Per-file atomic uploads and staged downloads, with checks for reported file size and remote close.
 - Linux x64 release asset (`shell-linux-x86_64`, statically linked with musl,
   usable under WSL) and its SHA-256 checksum, built by the release workflow
   alongside `shell.exe`. The workflow is renamed from "Windows release" to

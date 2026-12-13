@@ -28,7 +28,7 @@ shell exec --profile lab --file ./diagnostic.sh
 shell exec lab --stdin
 ```
 
-Each `exec` starts a fresh shell; it does not inherit terminal state. Check `completed`, `exit_code`, and `truncated`; capture is limited to 1 MiB per stream.
+Each `exec` starts a fresh shell; it does not inherit terminal state. `run` executes at the current interactive shell prompt, preserves state and returns a completion marker and exit code. Use it only when the prompt is idle. Its `output` is the displayed text; on Windows, tabs become spaces and long lines are split, so use `exec` for exact bytes. A Ctrl-C that interrupts a run makes it time out. `wait` observes text, regex matches or screen changes on the visible screen; text already shown matches at once. `read --since` gives parallel readers independent deltas. `read --tail` limits output to recent rows. Check `completed`, `exit_code`, and `truncated`; capture is limited to 1 MiB per stream.
 
 ## Persistent terminal
 
@@ -37,7 +37,10 @@ shell open debug lab
 shell open debug --profile lab
 shell send debug --text "cd /srv/app" --enter
 shell send debug --text "pwd; ls -la; ps aux" --enter
-shell read debug --history 100
+shell run debug --text "cargo test"
+shell wait debug --text "Finished"
+shell read debug --tail 40
+shell read debug --since 0
 shell read debug --screen full
 shell keys debug Ctrl-C
 shell resize debug 140 40
@@ -69,9 +72,10 @@ shell upload debug ./assets /srv/app/assets --recursive
 shell download debug /srv/app/assets ./assets --recursive
 shell upload debug ./config.json ./script.sh /srv/app/
 shell upload debug ./config.json /srv/app/config.json --overwrite
+shell upload debug ./config.json /srv/app/config.json --atomic
 ```
 
-Transfers use a separate SFTP connection with the session's saved settings. Remote paths must be absolute; no wildcard/home expansion. One source uses an exact target path; multiple sources retain their basenames inside the destination directory. Errors can leave partial files; inspect before retrying. `send --file` types text, not file bytes.
+Transfers use a separate SFTP connection with the session's saved settings. Remote paths must be absolute; no wildcard/home expansion. One source uses an exact target path; multiple sources retain their basenames inside the destination directory. Downloads stage files locally before publishing. `--atomic` stages uploads remotely. With `--atomic --overwrite`, the server needs the OpenSSH POSIX rename extension. A timeout can leave temporary `.shell-cli-*.part` files. Inspect before retrying. Use `shell cleanup` to remove stopped session records and quarantine corrupt ones. On Unix, `shell attach SESSION` uses the current terminal. Ctrl-] detaches. `send --file` types text, not file bytes.
 
 ## Visible terminal (Windows)
 
