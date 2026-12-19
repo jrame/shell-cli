@@ -45,6 +45,18 @@ impl Options {
             serde_json::to_writer(&mut *out, reply)?;
             return writeln!(out);
         }
+        // `open` has no screen yet: report success or the error alone.
+        if reply.action == ActionKind::Open && !self.detail {
+            return match &reply.error {
+                None => writeln!(out, "ok"),
+                Some(problem) => {
+                    let code = serde_json::to_value(problem.code)?;
+                    let code = code.as_str().unwrap_or("error");
+                    write!(out, "error: {code}: ")?;
+                    write_raw(out, &problem.message)
+                }
+            };
+        }
         // Administrative reports and acknowledgements are not terminal screens.
         let plain = matches!(
             reply.action,
@@ -275,6 +287,27 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "action: send\nhost: lab\nsession: debug\nid: session-id\ndelivery: acknowledged\nwait_status: skipped\n"
+        );
+    }
+
+    #[test]
+    fn open_prints_ok_or_the_error_alone() {
+        let mut reply = Reply::new(ActionKind::Open, "lab", Some("debug"));
+        reply.id = Some("session-id".into());
+        reply.delivery = Delivery::Acknowledged;
+        let mut out = Vec::new();
+        Options::default().write(&mut out, &reply).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "ok\n");
+
+        reply.error = Some(Problem {
+            code: ErrorCode::Transport,
+            message: "SSH startup failed: host key unknown".into(),
+        });
+        let mut out = Vec::new();
+        Options::default().write(&mut out, &reply).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "error: transport: SSH startup failed: host key unknown\n"
         );
     }
 

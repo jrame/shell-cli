@@ -26,6 +26,7 @@ standard `stty`; nothing is installed remotely.
 - [Visible terminal (Windows)](#visible-terminal-windows)
 - [Local storage and security](#local-storage-and-security)
 - [Exit codes and reply values](#exit-codes-and-reply-values)
+- [Troubleshooting](#troubleshooting)
 - [Validation and testing](#validation-and-testing)
 
 ## Install
@@ -362,6 +363,8 @@ timestamp_ms: 1793172517943
 - `profiles list`, `config show`, `list`, `doctor`, `--help` and `--version`
   print their content directly, without markers or default metadata. `list`
   prints a table of names, hosts and full IDs.
+- `open` prints `ok` on success, or `error: CODE: MESSAGE` on failure;
+  `--detail` or `--format json` returns the full reply.
 - Transfers print their summary and transfer report directly. `close` and
   acknowledgements without a snapshot (including `--async` input and resize)
   print action, target, delivery, available size and wait status.
@@ -732,6 +735,44 @@ Never resend SQL or commands automatically after an ambiguous failure.
 | `unchanged` | `resize` to the current size; no redraw expected |
 
 `completed` applies only to `run`; it means the shell marker arrived and `exit_code` is available. The other wait values do not prove that a remote command completed successfully.
+
+## Troubleshooting
+
+### `No ED25519 host key is known for HOST and you have requested strict checking`
+
+shell-cli runs OpenSSH with `BatchMode=yes` and `StrictHostKeyChecking=yes`,
+so it never asks to accept an unknown host key. Add the key to `known_hosts`
+once with the same OpenSSH client and settings, then retry:
+
+```text
+ssh -o StrictHostKeyChecking=ask user@host
+```
+
+Compare the fingerprint OpenSSH shows with the server's real one before you
+answer `yes`. On the server, through a trusted channel, run
+`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
+
+If the error persists:
+
+- **Same client.** If you pass `--ssh PATH`, make the first connection with
+  that executable. Other clients can use another `known_hosts`.
+- **Same name and port.** Keys are stored under the name you type (alias, DNS
+  name or IP). A nondefault port is stored as `[host]:PORT`, so pass the same
+  `-p`, `-J` and alias as the profile.
+- **Same configuration file.** If the profile sets `ssh_config`, add `-F FILE`
+  to the first connection. `ssh -G HOST` prints the effective `hostname`,
+  `port`, `userknownhostsfile` and `hostkeyalias`.
+- **WSL and Windows.** Each side has its own `~/.ssh`. The Windows client
+  does not read the WSL `~/.ssh/config`. Run shell-cli where your config
+  lives, or point `ssh_config` at it (for example
+  `\\wsl$\DISTRO\home\USER\.ssh\config`). `IdentityFile ~/...` then
+  resolves to the Windows home.
+- **Changed key.** After a server reinstall, remove the old entry with
+  `ssh-keygen -R host` (or `ssh-keygen -R "[host]:PORT"`) and connect again.
+
+`ssh-keyscan -t ed25519 host >> ~/.ssh/known_hosts` also works, but it trusts
+whatever the network returns: check the fingerprint with `ssh-keygen -lf`
+before you rely on it.
 
 ## Validation and testing
 

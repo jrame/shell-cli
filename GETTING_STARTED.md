@@ -7,7 +7,7 @@ cargo install --path .
 shell --version
 ```
 
-You need OpenSSH, key or agent authentication, and a host key already verified through your trusted SSH setup. The remote machine needs an SSH server and a POSIX shell. Authentication is noninteractive; unlock encrypted keys with `ssh-add` first.
+You need OpenSSH, key or agent authentication, and a host key already verified through your trusted SSH setup. The remote machine needs an SSH server and a POSIX shell. Authentication is noninteractive; unlock encrypted keys with `ssh-add` first. If `open` fails with `no ED25519 host key is known`, see [Troubleshooting](README.md#troubleshooting).
 
 Check access, then open a persistent terminal (replace `lab` with your SSH alias or `user@host`):
 

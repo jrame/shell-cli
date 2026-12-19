@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `open` prints `ok`, or `error: CODE: MESSAGE`, instead of an empty screen and metadata. `--detail` and `--format json` still return the full reply.
+
+### Documentation
+
+- Add a troubleshooting section for unknown host keys, including WSL and Windows OpenSSH configurations.
+
 ## [0.3.0] - 2026-12-13
 
 ### Fixed
