@@ -103,7 +103,7 @@ try {
     $null = Invoke-Cli -CliArgs @('download', $sessionName, "$remoteRoot/tree", $treeCopy, '-r', '--overwrite')
     # A multi-source command creates a container and retains source basenames.
     $batchUpload = Invoke-Cli -CliArgs @('upload', $sessionName, $tree, $source, "$remoteRoot/batch/", '-r')
-    if ($batchUpload.transfer.files -ne 3 -or $batchUpload.transfer.sources.Count -ne 2) { throw 'Incorrect selected-source report' }
+    if ($batchUpload.transfer.files -ne 3) { throw 'Incorrect selected-source report' }
     $batchCopy = Join-Path $nested 'batch-copy'
     $batchDownload = Invoke-Cli -CliArgs @('download', $sessionName, "$remoteRoot/batch/tree", "$remoteRoot/batch/$([IO.Path]::GetFileName($source))", $batchCopy, '-r')
     if ($batchDownload.transfer.files -ne 3 -or $batchDownload.transfer.directories -ne 4) { throw 'Incorrect batch download totals' }

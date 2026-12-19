@@ -32,12 +32,9 @@ const CHUNK: usize = 32 * 1024;
 const WINDOW: usize = 16;
 #[derive(Serialize, Deserialize)]
 pub(super) struct Report {
-    source: String,
-    destination: String,
-    bytes: u64,
-    sources: Vec<String>,
-    files: usize,
-    directories: usize,
+    pub(super) bytes: u64,
+    pub(super) files: usize,
+    pub(super) directories: usize,
 }
 
 pub(super) fn validate_paths(local: &Path, remote: &str) -> Result<(), Fault> {
@@ -165,19 +162,6 @@ pub(super) fn execute(
         _ => return Err(fault(ErrorCode::Validation, "expected a transfer command")),
     };
     let upload = matches!(direction, Direction::Upload { .. });
-    let sources: Vec<String> = if upload {
-        locals
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect()
-    } else {
-        remotes.clone()
-    };
-    let destination = if upload {
-        remotes[0].clone()
-    } else {
-        locals[0].to_string_lossy().into_owned()
-    };
     // Discovery may block on a network filesystem. Leave it on a separate
     // worker and wait only for the budget left by session resolution.
     let (upload_plan, locals, remotes) = bounded(deadline, move || {
@@ -276,10 +260,7 @@ pub(super) fn execute(
     }
     let (bytes, files, directories) = result.unwrap();
     reply.transfer = Some(Report {
-        source: sources[0].clone(),
-        destination,
         bytes,
-        sources,
         files,
         directories,
     });

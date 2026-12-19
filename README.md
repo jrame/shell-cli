@@ -629,11 +629,11 @@ shell download debug /tmp/result.bin /var/log/app.log .\results
 
 ### Report
 
-Success means every copy and file close completed. The reply includes a
-`transfer` object: `source` (first source), `sources`, `destination`, `bytes`,
-`files` and `directories` (including the destination root when it is a
-directory). A failure after the destination may have changed reports
-`delivery: unknown`.
+Success means every copy and file close completed. The default output is
+one line with the totals. JSON and `--detail` replies include a `transfer`
+object: `bytes`, `files` and `directories` (including the destination root
+when it is a directory). A failure after the destination may have changed
+reports `delivery: unknown`.
 
 ## Visible terminal (Windows)
 

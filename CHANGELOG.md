@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `open` prints `ok`, or `error: CODE: MESSAGE`, instead of an empty screen and metadata. `--detail` and `--format json` still return the full reply.
+- The `transfer` report no longer repeats the command's arguments: `source`, `sources` and `destination` are removed, leaving `bytes`, `files` and `directories`.
+- `upload` and `download` print only their totals line by default; the `transfer` object remains in `--format json` and `--detail`.
 
 ### Documentation
 

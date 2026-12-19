@@ -122,9 +122,8 @@ impl Options {
             }
         }
         if plain && !self.detail && reply.error.is_none() {
-            if let Some(transfer) = &reply.transfer {
-                write_field(out, "transfer", &serde_json::to_value(transfer)?, 0)?;
-            }
+            // A transfer's screen already states its totals; `transfer`
+            // stays in JSON and `--detail` for scripts.
             if reply.screen.is_none() && reply.sessions.is_none() {
                 let value = serde_json::to_value(reply)?;
                 for key in [
@@ -288,6 +287,32 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "action: send\nhost: lab\nsession: debug\nid: session-id\ndelivery: acknowledged\nwait_status: skipped\n"
         );
+    }
+
+    #[test]
+    fn transfer_totals_are_printed_once() {
+        let mut reply = Reply::new(ActionKind::Download, "lab", Some("debug"));
+        reply.delivery = Delivery::Acknowledged;
+        reply.screen = Some("Downloaded 1 files, 0 directories, 5 bytes.".into());
+        reply.transfer = Some(crate::transfer::Report {
+            bytes: 5,
+            files: 1,
+            directories: 0,
+        });
+        let mut out = Vec::new();
+        Options::default().write(&mut out, &reply).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Downloaded 1 files, 0 directories, 5 bytes.\n"
+        );
+        let mut out = Vec::new();
+        Options {
+            detail: true,
+            ..Options::default()
+        }
+        .write(&mut out, &reply)
+        .unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("transfer:\n"));
     }
 
     #[test]
