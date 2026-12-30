@@ -110,6 +110,50 @@ fn run_preserves_a_real_interactive_shell() {
 
 #[cfg(unix)]
 #[test]
+fn session_survives_a_kill_of_the_process_group_that_opened_it() {
+    use std::os::unix::process::CommandExt;
+    let terminal = TerminalFixture::new();
+    let mut open = terminal
+        .command(&["open", "debug", "lab"], true)
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let group = open.id() as libc::pid_t;
+    assert!(open.wait().unwrap().success());
+    // SAFETY: signals only the group created for this test's open command. It
+    // no longer exists (ESRCH) when the owner has left it.
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(terminal.invoke(&["status", "debug"], 0)["pane_dead"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn session_survives_the_terminal_that_opened_it() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    let terminal = TerminalFixture::new();
+    let pty = native_pty_system().openpty(PtySize::default()).unwrap();
+    // `open` leads the terminal's session: its exit hangs up that terminal's
+    // foreground process group.
+    let open = terminal.command(&["open", "debug", "lab"], true);
+    let mut cmd = CommandBuilder::new(open.get_program());
+    cmd.args(open.get_args());
+    for (key, value) in open.get_envs() {
+        cmd.env(key, value.unwrap());
+    }
+    let mut child = pty.slave.spawn_command(cmd).unwrap();
+    drop(pty.slave);
+    assert!(wait_exit(&mut child).success());
+    drop(pty.master);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(terminal.invoke(&["status", "debug"], 0)["pane_dead"], false);
+}
+
+#[cfg(unix)]
+#[test]
 fn attach_sends_input_and_detaches_without_closing_the_shell() {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     use std::{

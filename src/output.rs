@@ -118,6 +118,18 @@ impl Options {
                             session.id
                         )?;
                     }
+                    for session in sessions {
+                        if let Some(error) = &session.error {
+                            writeln!(
+                                out,
+                                "{} on {} could not be checked: {}: {}",
+                                session.name,
+                                session.host.as_deref().unwrap_or(&reply.host),
+                                error.code,
+                                error.message
+                            )?;
+                        }
+                    }
                 }
             }
         }

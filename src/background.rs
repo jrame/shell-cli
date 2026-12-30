@@ -8,15 +8,29 @@ pub struct Background(std::process::Child);
 #[cfg(not(windows))]
 impl Background {
     pub fn start(exe: &Path, config: &Path) -> io::Result<Self> {
+        use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
-        Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .arg("__serve-session")
             .arg(config)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(Self)
+            .stderr(Stdio::null());
+        // A session of its own keeps the owner out of the caller's process
+        // group and away from its controlling terminal. Otherwise Ctrl-C, a
+        // group kill or closing that terminal would end the SSH session.
+        // SAFETY: setsid is async-signal-safe, and the closure only calls it
+        // and reads errno between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().map(Self)
     }
     pub fn exited(&mut self) -> io::Result<bool> {
         self.0.try_wait().map(|s| s.is_some())

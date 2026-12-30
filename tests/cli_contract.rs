@@ -704,6 +704,54 @@ fn session_names_require_unambiguous_host() {
 }
 
 #[test]
+fn list_reports_an_unresponsive_owner_without_hiding_other_sessions() {
+    use std::io::{BufRead, BufReader};
+    let state = std::env::temp_dir().join(format!("shell-cli-frozen-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&state).unwrap();
+    let bind = || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    // The frozen owner's listener queues connections but never answers.
+    let (healthy, frozen) = (bind(), bind());
+    let mut paths = Vec::new();
+    let mut lifetimes = Vec::new();
+    for (host, name, listener) in [("one", "alpha", &healthy), ("two", "beta", &frozen)] {
+        let port = listener.local_addr().unwrap().port();
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = metadata(&state, host, name, port, &id);
+        lifetimes.push(hold_owner(&path));
+        paths.push(path);
+    }
+    let owner = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = healthy.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let reply = serde_json::json!({"version": 1, "action": "status", "host": "one", "session": "alpha", "delivery": "acknowledged", "timestamp_ms": 0, "truncated": false});
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+    let args = ["list", "--timeout", "1"];
+    let output = invoke_in_state(&args, None, Some(&state));
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stdout);
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(reply["error"].is_null());
+    assert_eq!(reply["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["sessions"][0]["name"], "alpha");
+    assert!(reply["sessions"][0].get("error").is_none());
+    assert_eq!(reply["sessions"][1]["name"], "beta");
+    assert_eq!(reply["sessions"][1]["error"]["code"], "timeout");
+    let output = invoke_with_format(&args, None, Some(&state), false);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("| alpha | one |") && text.contains("| beta | two |"));
+    assert!(text.contains("beta on two could not be checked: timeout: "));
+    assert!(!text.contains("alpha on one"));
+    // An unanswered check is no proof that the owner stopped.
+    assert!(paths.iter().all(|path| path.exists()));
+    owner.join().unwrap();
+    drop((lifetimes, frozen));
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
 fn list_without_host_includes_hosts_and_preserves_filtering() {
     use std::io::{BufRead, BufReader};
     let state = std::env::temp_dir().join(format!("shell-cli-list-{}", uuid::Uuid::new_v4()));

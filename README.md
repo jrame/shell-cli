@@ -123,6 +123,9 @@ shell close debug
 - `list` shows all local sessions with their hosts and IDs; `list HOST`
   filters by host. With `--profile`, an omitted `list` host uses the profile's
   host.
+- A session whose owner does not answer within `--timeout` stays in the list.
+  A line under the table gives the reason; in JSON, that entry of `sessions`
+  has an `error` with `code` and `message`. `list` still exits 0.
 - `doctor` and `exec` take a host or profile, not a session name.
 
 ### Lifetime
@@ -132,6 +135,10 @@ shell close debug
   is no automatic reconnection or replay. SSH keepalives
   (`ServerAliveInterval=15`, `ServerAliveCountMax=3`) detect an unresponsive
   connection.
+- The owner is detached from the terminal and process group that ran `open`:
+  closing that terminal, or pressing Ctrl-C in the calling script, does not end
+  the session. On Linux, a service manager can still stop all of a user's
+  processes at logout (`KillUserProcesses` in systemd-logind).
 - An exited SSH process is reported as `pane_dead: true`; its final screen
   remains readable for up to five minutes or until `close`.
 - `close` terminates SSH and removes the local session record.

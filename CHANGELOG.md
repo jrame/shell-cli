@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On Unix, the session owner runs in its own process session. Closing the terminal that ran `open`, or interrupting or killing the process group of the calling script, no longer ends the SSH session.
+- `list` no longer fails when one session owner does not answer. That session stays listed with the reason (an `error` object on its `sessions` entry in JSON), and `list` exits 0.
+
+### Security
+
+- Update `serde_json` to 1.0.158 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and replace yanked `serde` and `pin-project-lite` versions.
+
 ### Changed
 
 - `open` prints `ok`, or `error: CODE: MESSAGE`, instead of an empty screen and metadata. `--detail` and `--format json` still return the full reply.

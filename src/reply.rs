@@ -170,6 +170,9 @@ pub(crate) struct Session {
     pub(crate) host: Option<String>,
     pub(crate) name: String,
     pub(crate) id: String,
+    /// Why this session's owner could not confirm its status; absent when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<Problem>,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Problem {

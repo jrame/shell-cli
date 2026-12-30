@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     cli::{context, expected_id, Cli},
-    reply::Session,
+    reply::{Problem, Session},
     transfer,
 };
 use std::{
@@ -75,7 +75,27 @@ fn resolve_in(action: &mut Action, dir: &Path) -> Result<Option<String>, Fault> 
     }
 }
 
-fn list_one(dir: &Path, entry: &Entry, timeout: u64) -> Result<Option<Session>, Fault> {
+/// One listed session, or `None` once its stopped record is removed. A session
+/// that cannot be checked stays listed with its error, so it hides no other.
+fn list_one(dir: &Path, entry: &Entry, timeout: u64) -> Option<Session> {
+    let error = match check_listed(dir, entry, timeout) {
+        Ok(true) => None,
+        Ok(false) => return None,
+        Err(e) => Some(Problem {
+            code: e.code,
+            message: e.message,
+        }),
+    };
+    Some(Session {
+        host: Some(entry.host.clone()),
+        name: entry.session.clone(),
+        id: entry.id.clone(),
+        error,
+    })
+}
+
+/// Whether the owner answers; a stopped owner's record is removed.
+fn check_listed(dir: &Path, entry: &Entry, timeout: u64) -> Result<bool, Fault> {
     let path = entry_path(dir, &entry.host, &entry.session);
     if !owner_stopped(&path)? {
         let action = Action::Status {
@@ -83,20 +103,14 @@ fn list_one(dir: &Path, entry: &Entry, timeout: u64) -> Result<Option<Session>, 
             session: entry.session.clone(),
         };
         match request(entry, action, timeout) {
-            Ok(r) if r.error.is_none() => {
-                return Ok(Some(Session {
-                    host: Some(entry.host.clone()),
-                    name: entry.session.clone(),
-                    id: entry.id.clone(),
-                }))
-            }
+            Ok(r) if r.error.is_none() => return Ok(true),
             Ok(_) => return Err(local("local session owner rejected status")),
             Err(e) if e.code == ErrorCode::SessionNotFound => {}
             Err(e) => return Err(e),
         }
     }
     remove_stopped_record(&path, &entry.id)?;
-    Ok(None)
+    Ok(false)
 }
 
 pub(crate) fn dispatch(cli: &Cli, target: Target, deadline: Instant) -> Result<Reply, Fault> {
@@ -130,7 +144,7 @@ pub(crate) fn dispatch(cli: &Cli, target: Target, deadline: Instant) -> Result<R
                 }
                 for task in tasks {
                     if let Some(session) =
-                        task.join().map_err(|_| local("status worker stopped"))??
+                        task.join().map_err(|_| local("status worker stopped"))?
                     {
                         sessions.push(session);
                     }
