@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
 ### Fixed
 
 - On Unix, the session owner runs in its own process session. Closing the terminal that ran `open`, or interrupting or killing the process group of the calling script, no longer ends the SSH session.
