@@ -62,8 +62,9 @@ impl TerminalFixture {
         std::fs::write(self.root.join("control"), command).unwrap();
     }
 
+    /// Start a resize that outlasts the commands a test runs while it waits.
     pub fn resize(&self, width: &str, height: &str) -> Child {
-        self.command(&["resize", "debug", width, height], true)
+        self.command(&["--timeout", "15", "resize", "debug", width, height], true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

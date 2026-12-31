@@ -1,10 +1,16 @@
 //! Local stand-in for SSH: controlled terminal redraws without a network connection.
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn draw(text: &str) {
     print!("\x1b[2J\x1b[H{text}");
     io::stdout().flush().unwrap();
+}
+
+/// Wall clock, which the test process shares.
+fn now() -> u128 {
+    let elapsed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    elapsed.unwrap().as_micros()
 }
 
 fn main() {
@@ -49,16 +55,34 @@ fn main() {
     }
     let control = std::env::var_os("SHELL_CLI_TEST_TERMINAL_CONTROL").unwrap();
     let mut previous = String::new();
+    // Record the longest silence each redraw can have ended, from the start of the
+    // previous continuous frame to the end of this one, so that a test can tell a
+    // loaded machine from a defect.
+    let gaps = std::path::Path::new(&control).with_file_name("gaps");
+    let mut gaps = std::fs::File::create(gaps).unwrap();
+    let mut frame = 0u64;
+    let mut last_busy: Option<u128> = None;
     loop {
         let command = std::fs::read_to_string(&control).unwrap_or_default();
-        if command == "busy" {
-            draw("continuous redraw");
-        } else if command != previous {
-            if let Some(text) = command.strip_prefix("draw ") {
-                draw(text);
+        // The file is empty while a test is replacing its contents.
+        if !command.is_empty() {
+            let started = now();
+            let busy = command == "busy";
+            if busy {
+                frame += 1;
+                draw(&format!("continuous redraw {frame}."));
+            } else if command != previous {
+                if let Some(text) = command.strip_prefix("draw ") {
+                    draw(text);
+                }
             }
+            if let Some(last) = last_busy {
+                let gap = format!("{last} {}\n", now());
+                gaps.write_all(gap.as_bytes()).unwrap();
+            }
+            last_busy = busy.then_some(started);
+            previous = command;
         }
-        previous = command;
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }

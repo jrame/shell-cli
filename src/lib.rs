@@ -100,15 +100,30 @@ fn execute(cli: &mut Cli, reply: &mut Reply) -> Result<(), Fault> {
             Action::Show { .. } | Action::Open { headed: true, .. }
         )
     {
-        session::show(
-            cli,
-            reply
-                .id
-                .as_deref()
-                .ok_or_else(|| fault(ErrorCode::Local, "missing owner identity"))?,
-        )?;
+        let shown = reply
+            .id
+            .as_deref()
+            .ok_or_else(|| fault(ErrorCode::Local, "missing owner identity"))
+            .and_then(|id| session::show(cli, id));
+        if let Err(e) = shown {
+            return Err(match &cli.command {
+                Action::Open { host, session, .. } => window_fault(e, host, session),
+                _ => e,
+            });
+        }
     }
     Ok(())
+}
+
+/// `open --headed` failed after the session started: say that it is running,
+/// because a retry of `open` would conflict with it.
+fn window_fault(mut e: Fault, host: &str, session: &str) -> Fault {
+    e.message = format!(
+        "session is open, but its window could not be launched: {}; \
+         retry with `shell show {session} --host {host}`",
+        e.message
+    );
+    e
 }
 
 /// Parse one invocation and return its process exit code. Owner and viewer
@@ -160,4 +175,21 @@ pub fn run() -> i32 {
         return ErrorCode::Local.exit();
     }
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_failure_reports_the_open_session() {
+        let e = window_fault(fault(ErrorCode::Local, "access denied"), "lab", "debug");
+        assert_eq!(e.code, ErrorCode::Local);
+        assert!(!e.unknown);
+        assert_eq!(
+            e.message,
+            "session is open, but its window could not be launched: access denied; \
+             retry with `shell show debug --host lab`"
+        );
+    }
 }

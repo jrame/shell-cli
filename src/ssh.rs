@@ -78,8 +78,28 @@ pub(crate) fn command(ssh: &Path, args: Vec<OsString>) -> Command {
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        keep_standard_handles();
     }
     command
+}
+
+/// Stop child processes from inheriting this process's standard handles. Windows
+/// passes on every inheritable handle, not only the redirected ones, so an SSH
+/// descendant that outlives a timeout would keep the caller's pipes open and
+/// block a caller that reads our output to its end.
+#[cfg(windows)]
+fn keep_standard_handles() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: this only changes a flag. A missing or closed handle makes the
+        // call fail, and then there is nothing to inherit.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 #[derive(Default)]

@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - On Unix, the session owner runs in its own process session. Closing the terminal that ran `open`, or interrupting or killing the process group of the calling script, no longer ends the SSH session.
-- `list` no longer fails when one session owner does not answer. That session stays listed with the reason (an `error` object on its `sessions` entry in JSON), and `list` exits 0.
+- `list` no longer fails when one session owner does not answer. That session stays listed with the reason (an `error` object on its `sessions` entry in JSON; a separate paragraph under the table in Markdown), and `list` exits 0.
+- When `open --headed` starts the session but cannot launch its window, the error now says that the session is open and gives the `shell show` command to retry.
+- On Windows, `exec`, `doctor`, `upload` and `download` no longer pass their own output handles to SSH. A process started by SSH that outlived a timeout could keep the output open and block a caller reading it to the end.
 
 ### Security
 
@@ -18,13 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `open` rejects session names that start with `-`, which other commands would read as options. A session already open under such a name can still be closed with `shell close -- NAME`.
 - `open` prints `ok`, or `error: CODE: MESSAGE`, instead of an empty screen and metadata. `--detail` and `--format json` still return the full reply.
 - The `transfer` report no longer repeats the command's arguments: `source`, `sources` and `destination` are removed, leaving `bytes`, `files` and `directories`.
 - `upload` and `download` print only their totals line by default; the `transfer` object remains in `--format json` and `--detail`.
 
 ### Documentation
 
-- Add a troubleshooting section for unknown host keys, including WSL and Windows OpenSSH configurations.
+- Add a troubleshooting section for unknown host keys, including WSL and Windows OpenSSH configurations. Its `ssh-keyscan` procedure checks the fingerprint before the key is added to `known_hosts`.
 
 ## [0.3.0] - 2026-12-13
 

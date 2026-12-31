@@ -5,7 +5,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let script = args.last().unwrap().as_str();
     if script == "hold" {
-        std::thread::sleep(Duration::from_secs(2));
+        // Keep the inherited pipes open until the test releases them.
+        let release = std::env::current_exe().unwrap().with_extension("release");
+        let start = std::time::Instant::now();
+        while !release.exists() && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         return;
     }
     assert!(args.contains(&"-T".into()));
@@ -39,7 +44,7 @@ fn main() {
             eprint!("diagnostic\n");
             io::stdout().flush().unwrap();
             io::stderr().flush().unwrap();
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(30));
         }
         "inherited" => {
             print!("parent output\n");

@@ -136,17 +136,24 @@ fn remote_failure_keeps_streams_and_transport_failure_stays_unknown() {
 
 #[test]
 fn timeout_retains_partial_output_and_does_not_wait_for_inherited_pipes() {
+    // Build the mock before timing anything.
+    let release = mock().with_extension("release");
     for (script, stdout) in [
         ("timeout", "before timeout\n"),
         ("inherited", "parent output\n"),
     ] {
+        // This reads the output of `shell` to its end, so it also fails if the
+        // descendant holds the handles `shell` itself writes to.
         let start = Instant::now();
         let r = reply(
-            &["--timeout", "1", "exec", "lab", "--text", script],
+            &["--timeout", "3", "exec", "lab", "--text", script],
             None,
             6,
         );
-        assert!(start.elapsed() < Duration::from_secs(3));
+        let elapsed = start.elapsed();
+        // The mock command, or the descendant holding its pipes, lasts 30 s.
+        assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
         assert_eq!(r["stdout"], stdout);
         if script == "timeout" {
             assert_eq!(r["stderr"], "diagnostic\n");
@@ -156,6 +163,7 @@ fn timeout_retains_partial_output_and_does_not_wait_for_inherited_pipes() {
         assert_eq!(r["delivery"], "unknown");
         assert_eq!(r["error"]["code"], "timeout");
     }
+    std::fs::write(release, "").unwrap();
 }
 
 #[test]

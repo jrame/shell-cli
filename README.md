@@ -100,9 +100,9 @@ shell close debug
 
 - `open SESSION HOST` starts one background owner on this machine and one
   persistent SSH connection. A failed initial connection is cleaned up.
-- Session names contain 1–64 ASCII letters, digits, `_` or `-`, and are unique
-  across all hosts on this client. Opening a name held by a running owner
-  returns `conflict` before starting SSH; close it first.
+- Session names contain 1–64 ASCII letters, digits, `_` or `-`, do not start
+  with `-`, and are unique across all hosts on this client. Opening a name
+  held by a running owner returns `conflict` before starting SSH; close it first.
 - Hosts are OpenSSH aliases or `user@host`. Use `--port` or an alias for a
   nondefault port, and an alias for IPv6 addresses.
 - The terminal defaults to 120 columns × 40 rows. Override with `--width` and
@@ -124,7 +124,7 @@ shell close debug
   filters by host. With `--profile`, an omitted `list` host uses the profile's
   host.
 - A session whose owner does not answer within `--timeout` stays in the list.
-  A line under the table gives the reason; in JSON, that entry of `sessions`
+  A paragraph under the table gives the reason; in JSON, that entry of `sessions`
   has an `error` with `code` and `message`. `list` still exits 0.
 - `doctor` and `exec` take a host or profile, not a session name.
 
@@ -372,9 +372,9 @@ timestamp_ms: 1793172517943
   prints a table of names, hosts and full IDs.
 - `open` prints `ok` on success, or `error: CODE: MESSAGE` on failure;
   `--detail` or `--format json` returns the full reply.
-- Transfers print their summary and transfer report directly. `close` and
-  acknowledgements without a snapshot (including `--async` input and resize)
-  print action, target, delivery, available size and wait status.
+- Transfers print one line with their totals. `close` and acknowledgements
+  without a snapshot (including `--async` input and resize) print action,
+  target, delivery, available size and wait status.
 - `exec` prints `###stdout` and `###stderr` sections followed by metadata.
 - `--detail` adds every remaining field under metadata (`action`,
   `alternate_screen`, `delivery`, `error`, `history`, `host`, `id`,
@@ -674,7 +674,9 @@ usual reply right after launching the display process.
   depends on the Windows console.
 - A successful `show` means the console process was launched, not that it
   attached; attachment failures are printed in that console. If the display
-  fails after `open --headed`, the session remains available.
+  fails after `open --headed`, the session remains available. If the console
+  process itself cannot be launched, `open --headed` returns an error saying
+  that the session is open; retry with `shell show SESSION`, not `open`.
 - On other platforms the owner works without a window; `show` and `--headed`
   return a `local` error.
 
@@ -777,9 +779,19 @@ If the error persists:
 - **Changed key.** After a server reinstall, remove the old entry with
   `ssh-keygen -R host` (or `ssh-keygen -R "[host]:PORT"`) and connect again.
 
-`ssh-keyscan -t ed25519 host >> ~/.ssh/known_hosts` also works, but it trusts
-whatever the network returns: check the fingerprint with `ssh-keygen -lf`
-before you rely on it.
+`ssh-keyscan` also works, but it returns whatever the network sends. Save the
+key to a temporary file and print its fingerprint first:
+
+```text
+ssh-keyscan -t ed25519 host > host.key
+ssh-keygen -lf host.key
+```
+
+Only if the fingerprint matches the one read on the server through a trusted
+channel, append the contents of `host.key` to `~/.ssh/known_hosts`, then
+delete `host.key`. For a nondefault port, add `-p PORT` to `ssh-keyscan`.
+On Windows, use `cmd` or PowerShell 7: `>` in Windows PowerShell 5.1 writes
+UTF-16, which OpenSSH cannot read.
 
 ## Validation and testing
 

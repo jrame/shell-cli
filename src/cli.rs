@@ -449,6 +449,18 @@ mod tests {
         assert!(!valid_name("../../oops"));
     }
     #[test]
+    fn open_rejects_a_leading_hyphen_in_the_session_name() {
+        let validate = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            validate_action(&cli.command)
+        };
+        let error = validate(&["shell", "open", "--", "-test", "lab"]).unwrap_err();
+        assert_eq!(error.message, "session name must not start with '-'");
+        assert!(validate(&["shell", "open", "my-test", "lab"]).is_ok());
+        // A session opened by an older version can still be closed.
+        assert!(validate(&["shell", "close", "--", "-test"]).is_ok());
+    }
+    #[test]
     fn keys_are_explicit() {
         assert_eq!(key("Ctrl-C"), Some("\u{3}"));
         assert_eq!(key("SQL"), None);

@@ -153,6 +153,14 @@ pub(crate) fn validate_action(action: &Action) -> Result<(), Fault> {
         return Err(fault(ErrorCode::Validation, "invalid session id"));
     }
     match action {
+        // Other commands would parse the name as an option. They still accept
+        // it after `--`, so a session opened by an older version can be closed.
+        Action::Open { session, .. } if session.starts_with('-') => {
+            return Err(fault(
+                ErrorCode::Validation,
+                "session name must not start with '-'",
+            ))
+        }
         Action::Read {
             tail: Some(n),
             history,

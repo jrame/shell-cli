@@ -120,9 +120,11 @@ impl Options {
                     }
                     for session in sessions {
                         if let Some(error) = &session.error {
+                            // Without a blank line, Markdown reads the text
+                            // as another table row.
                             writeln!(
                                 out,
-                                "{} on {} could not be checked: {}: {}",
+                                "\n{} on {} could not be checked: {}: {}",
                                 session.name,
                                 session.host.as_deref().unwrap_or(&reply.host),
                                 error.code,

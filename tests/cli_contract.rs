@@ -742,7 +742,8 @@ fn list_reports_an_unresponsive_owner_without_hiding_other_sessions() {
     let output = invoke_with_format(&args, None, Some(&state), false);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("| alpha | one |") && text.contains("| beta | two |"));
-    assert!(text.contains("beta on two could not be checked: timeout: "));
+    // The blank line ends the Markdown table before the diagnostic.
+    assert!(text.contains(" |\n\nbeta on two could not be checked: timeout: "));
     assert!(!text.contains("alpha on one"));
     // An unanswered check is no proof that the owner stopped.
     assert!(paths.iter().all(|path| path.exists()));
