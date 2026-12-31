@@ -2,8 +2,10 @@
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime};
 
+/// Overwrite the screen, then erase the rest. Clearing it first would let a
+/// snapshot taken between the two steps see an empty screen.
 fn draw(text: &str) {
-    print!("\x1b[2J\x1b[H{text}");
+    print!("\x1b[H{text}\x1b[J");
     io::stdout().flush().unwrap();
 }
 

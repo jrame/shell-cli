@@ -190,10 +190,13 @@ fn resize_waits_for_redraw_returns_full_screen_and_supports_async() {
         timed_out["size"],
         serde_json::json!({"width": 120, "height": 34})
     );
-    assert!(timed_out["screen"]
-        .as_str()
-        .unwrap()
-        .contains("continuous redraw"));
+    assert!(
+        timed_out["screen"]
+            .as_str()
+            .unwrap()
+            .contains("continuous redraw"),
+        "{timed_out}"
+    );
     fixture.control("idle");
     assert_eq!(fixture.invoke(&["status", "debug"], 0)["pane_dead"], false);
 }
